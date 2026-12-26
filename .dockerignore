@@ -1,0 +1,12 @@
+.git
+.github
+scripts/local.sh
+.env
+__pycache__/
+logs/
+opt-loop/
+runs/
+docs/
+handoff_v*.md
+tensorfold/.zig-cache
+tensorfold/zig-out

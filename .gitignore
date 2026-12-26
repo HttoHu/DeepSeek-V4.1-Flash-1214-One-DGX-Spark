@@ -1,8 +1,10 @@
 scripts/local.sh
 .env
 __pycache__/
-logs/
-opt-loop/
+/logs/
+/opt-loop/
 handoff_v*.md
-docs/
-runs/
+/docs/
+/runs/
+tensorfold/.zig-cache/
+tensorfold/zig-out/

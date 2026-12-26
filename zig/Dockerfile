@@ -32,17 +32,12 @@ RUN ok=0; \
 
 ARG SM=121
 ARG TF_REPO=https://github.com/ashhart/TensorFold.git
-ARG TF_REF
+ARG TF_REF=local
 ARG XGRAMMAR_TAG=v0.2.8
 ARG XGRAMMAR_COMMIT=97787376faee5ed8466cfad57c99855e4ce2f6aa
 
-# Fetch upstream TensorFold at the pinned commit and apply any minimal local patches
-RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REPO}" && \
-    git fetch -q --depth 1 origin "${TF_REF}" && git checkout -q --detach FETCH_HEAD && \
-    test "$(git rev-parse HEAD)" = "${TF_REF}"
-COPY patches-upstream /opt/tf-patches-upstream
-RUN cd /tensorfold && \
-    for p in /opt/tf-patches-upstream/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
+# Copy vendored local TensorFold source tree (inlined upstream + DGX Spark TP=1 changes)
+COPY tensorfold /tensorfold
 
 # Build tp_mailbox.fatbin, dsv41-serve (tensorfold-dsv41 + tf-dsv41), dsv41-assets, and dsv41-engram-pack
 RUN cd /tensorfold && \

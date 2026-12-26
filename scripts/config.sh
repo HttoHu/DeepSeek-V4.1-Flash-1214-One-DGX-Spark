@@ -92,8 +92,10 @@ REF_PATCHES_REV="${REF_PATCHES_REV:-391d677b300d9b53e64f4265a261c0b329ea58e0}"
 
 image_hash() {
   ( cd "$_cfg_root" || exit 1
-    cat zig/patches-upstream/*.patch 2>/dev/null
-    cat zig/Dockerfile
+    {
+      printf '%s\0' zig/Dockerfile tensorfold/build.zig tensorfold/build.zig.zon tensorfold/.zig-version
+      LC_ALL=C find tensorfold/zig -type f -print0 2>/dev/null | LC_ALL=C sort -z
+    } | xargs -0 sha256sum
     echo "$TF_REPO $TF_REF zig-$ZIG_VERSION $ZIG_SHA256 $BASE_IMAGE"
   ) | sha256sum | cut -c1-12
 }
@@ -630,7 +632,7 @@ else
 fi
 prepared_state() {
   local f
-  f=("engine=ashhart/TensorFold@${TF_REF:0:12}"
+  f=("engine=local-tensorfold@${TF_REF:0:12}"
      "tp=$TP"
      "image=$(image_ident "$IMAGE")"
      "model=$MODEL_DIR@$(model_fingerprint)"

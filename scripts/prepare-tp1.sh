@@ -38,14 +38,9 @@ hash=$(image_hash)
 built=$(docker image inspect -f '{{index .Config.Labels "tf.hash"}}' "$IMAGE" 2>/dev/null || true)
 if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
   docker image inspect "$BASE_IMAGE" >/dev/null 2>&1 || { log "Pulling $BASE_IMAGE"; docker pull "$BASE_IMAGE" >/dev/null; }
-  log "Building $IMAGE from $TF_REPO @ ${TF_REF:0:12} (Zig $ZIG_VERSION, sm_121)"
-  ctx=$(mktemp -d "$STATE_DIR/build.XXXXXX")
-  trap 'rm -rf -- "$ctx"' EXIT
-  cp zig/Dockerfile "$ctx/Dockerfile"
-  mkdir -p "$ctx/patches-upstream"
-  cp -r zig/patches-upstream/. "$ctx/patches-upstream/" 2>/dev/null || true
+  log "Building $IMAGE from local tensorfold/ (upstream ${TF_REF:0:12}, Zig $ZIG_VERSION, sm_121)"
   nocache=(); [[ $REBUILD -eq 1 ]] && nocache=(--no-cache)
-  docker build "${nocache[@]}" -t "$IMAGE" -f "$ctx/Dockerfile" \
+  docker build "${nocache[@]}" -t "$IMAGE" -f zig/Dockerfile \
     --build-arg BASE_IMAGE="$BASE_IMAGE" \
     --build-arg TF_REPO="$TF_REPO" \
     --build-arg TF_REF="$TF_REF" \
@@ -53,8 +48,7 @@ if [[ $REBUILD -eq 1 || "$built" != "$hash" ]]; then
     --build-arg ZIG_SHA256="$ZIG_SHA256" \
     --build-arg ZIG_MIRRORS="$ZIG_MIRRORS" \
     --build-arg IMAGE_HASH="$hash" \
-    "$ctx"
-  rm -rf -- "$ctx"; trap - EXIT
+    .
 else
   log "Image $IMAGE already built (hash $hash; --rebuild forces it)"
 fi
