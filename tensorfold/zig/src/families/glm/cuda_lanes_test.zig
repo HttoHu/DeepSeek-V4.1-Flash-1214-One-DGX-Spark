@@ -222,6 +222,7 @@ const FakeBackend = struct {
     x: FakeLeader,
     alone: bool = false,
     mtp_confidence: ?f64 = 0.5,
+    copy_confidence: bool = false,
     shared_verifies: usize = 0,
     lanes: std.AutoHashMapUnmanaged(*const lanes.Stream, FakeLane) = .empty,
     drawn: [64]u32 = undefined,
@@ -435,6 +436,30 @@ test "shared head costs: a 3-stream shared MTP round verifies without head draft
     try std.testing.expectEqual(@as(usize, 0), fb.x.keeps);
 }
 
+test "shared head costs: sampled MTP requests scores only under confidence without copies" {
+    const a = std.testing.allocator;
+    var e: FakeEngine = .{ .gpa = a };
+    var b: FakeBackend = .{ .x = .{ .e = &e } };
+    defer b.lanes.deinit(a);
+    var sampled = try lanes.Stream.init(a, .{ .id = "s", .prompt = &.{1}, .max_new = 4, .sampling = .{ .seed = 7, .temperature = 1 } });
+    defer sampled.deinit(a);
+    var greedy = try lanes.Stream.init(a, .{ .id = "g", .prompt = &.{1}, .max_new = 4 });
+    defer greedy.deinit(a);
+    var req: [2]lanes.backend.DraftRequest = undefined;
+    for ([_]*lanes.Stream{ &sampled, &greedy }, 0..) |s, i| {
+        try b.lanes.put(a, s, .{ .slot = @intCast(i) });
+        req[i] = .{ .stream = s, .position = 1, .depth = 1, .follow = &.{7}, .rows = &.{0}, .start = 0 };
+    }
+    for ([_]?f64{ null, 0, 0.5 }) |floor| for ([_]bool{ false, true }) |copies| for (1..3) |n| {
+        b.mtp_confidence = floor;
+        b.copy_confidence = copies;
+        for (req) |r| b.lanes.getPtr(r.stream).?.chances[0] = -1;
+        try draftRound(&b, req[0..n]);
+        try std.testing.expectEqual(floor != null and !copies, b.lanes.getPtr(&sampled).?.chances[0] == 0.9);
+        try std.testing.expectEqual(n == 2 and floor != null, b.lanes.getPtr(&greedy).?.chances[0] == 0.9);
+    };
+}
+
 test "shared head costs: a mid-cohort failure cannot keep a committed prefix twice" {
     const a = std.testing.allocator;
     var e: FakeEngine = .{ .gpa = a };
@@ -472,12 +497,15 @@ test "shared head costs: cohort validation precedes every keep and device operat
     }
     var e: engine.Engine = undefined;
     e.mtp = true;
+    e.has_drafter = false;
     e.seqs = .empty;
     e.seqs.items = &ptrs;
     e.seqs.capacity = ptrs.len;
     e.w.mtp = @as(@TypeOf(e.w.mtp.?), undefined);
-    e.bm.rows = fw.window_rows;
-    e.bm.prefill = false;
+    var bm: fw.Buffers = undefined;
+    bm.rows = fw.window_rows;
+    bm.prefill = false;
+    e.bm = bm;
     var output: [2][3]u32 = undefined;
     var parts = [_]mtp_shared.DraftPart{
         .{ .slot = 0, .kept = 2, .follow = &.{ 1, 2 }, .depth = 3, .out = &output[0] },
@@ -502,6 +530,25 @@ test "shared head costs: cohort validation precedes every keep and device operat
     }
     try std.testing.expectError(error.WindowTooWide, e.draftShared(&parts));
     try std.testing.expectEqual(@as(usize, 10), seqs[0].st.mtp_len);
+}
+
+test "GLM external drafter: native MTP entry points refuse with error.NoDraftHead when has_drafter is true" {
+    var e: engine.Engine = undefined;
+    e.mtp = true;
+    e.has_drafter = true;
+    e.w.mtp = null;
+    e.bm = null;
+    var out: [2]u32 = undefined;
+    try std.testing.expectError(error.NoDraftHead, e.draft(false, &.{1}, 1, &out, null));
+    var parts = [_]mtp_shared.DraftPart{
+        .{ .slot = 0, .follow = &.{1}, .depth = 1, .out = out[0..1] },
+    };
+    try std.testing.expectError(error.NoDraftHead, e.draftShared(&parts));
+    var self: Lanes = .{ .x = .{ .e = &e, .link = undefined } };
+    try std.testing.expectError(error.NoDraftHead, Lanes.draftRound(&self, &.{}));
+    // Even if mtpHead() were true, missing bm scratch refuses cleanly instead of dereferencing null.
+    e.has_drafter = false;
+    try std.testing.expectError(error.NoDraftHead, e.draft(false, &.{1}, 1, &out, null));
 }
 
 test "resident slots: preferredSlot claims a free resident home and falls back when taken or ineligible" {

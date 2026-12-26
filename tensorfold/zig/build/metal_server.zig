@@ -29,6 +29,8 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const native = b.step("native", "tensorfold-native with the Metal engines into zig-out/native/bin (bundles: -Dcpu=apple_m1)");
     native.dependOn(&install.step);
     if (no_compiler) |fail| native.dependOn(fail);
+    const native_runtime = b.step("native-runtime", "tensorfold-native with runtime-compiled Metal engines (Day-0 / Myelin / MSL-from-source) without precompiled metallibs");
+    native_runtime.dependOn(&install.step);
     // Link libSystem's memcpy to avoid compiler-rt's weak replacement.
     const libc_mem = b.addSystemCommand(&.{ "sh", "-c", "nm -m \"$0\" | grep -q 'external _memcpy (from libSystem)' || { echo 'tensorfold-native links its own memcpy: find the typed std.json int parse or 128-bit float conversion that pulled in compiler-rt'; exit 1; }" });
     libc_mem.addArtifactArg(exe);
@@ -111,7 +113,13 @@ pub fn nativeServer(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     const flint_draft_host = b.step("test-flint-draft-host", "Flint draft config, taps and first-token metadata without devices");
     for ([_]*std.Build.Module{ engine, api.import_table.get("lanes").? }) |module|
         flint_draft_host.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = module, .filters = &.{"Flint DFlash2"} })).step);
+    const clef = b.step("test-clef2-metal-host", "Clef-2 host reductions and native Metal admission without a checkpoint");
+    const decisions = b.createModule(.{ .root_source_file = b.path("zig/src/native/clef_metal.zig"), .target = target, .optimize = .Debug, .link_libc = true });
+    for (engines.import_table.keys(), engines.import_table.values()) |name, module| decisions.addImport(name, module);
+    clef.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = core, .filters = &.{"Clef-2"} })).step);
+    clef.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = decisions })).step);
     const native_tests = b.step("test-native", "The Metal engines module's host-side tests");
+    native_tests.dependOn(clef);
     native_tests.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engines })).step);
     const capabilities = b.createModule(.{ .root_source_file = b.path("zig/src/native/inkling2_capabilities_test.zig"), .target = target, .optimize = .Debug, .link_libc = true });
     for (engines.import_table.keys(), engines.import_table.values()) |name, module| capabilities.addImport(name, module);

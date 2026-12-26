@@ -20,7 +20,10 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     lifetime.dependOn(&lifetime_run.step);
     const graphs = b.step("test-flashnext-rank-graphs-host", "Head and rollback graphs with a rank's collective, and their keys");
     graphs.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "rank graphs:", "window graph", "graph tail:", "flashnext TF_ROCE_MAX_KB" } })).step);
-    const penalties = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "flashnext cuda penalties:", "shared verify dispatch:", "penalty rows:", "penalties:" } }));
+    const tp4 = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"flashnext tp4:"} }));
+    b.step("test-flashnext-tp4-host", "Flash Next CUDA TP=4 rank validation, sharding, 4-rank collectives, and >262k BF16 KV planning").dependOn(&tp4.step);
+    all.dependOn(&tp4.step);
+    const penalties = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "flashnext cuda penalties:", "shared verify dispatch:", "shared verify frame:", "penalty rows:", "penalties:" } }));
     b.step("test-flashnext-cuda-penalties-host", "Presence and frequency penalties on Flash Next CUDA lanes: staging, shared rows, drafts and rollback, the switch, without a GPU").dependOn(&penalties.step);
     all.dependOn(&penalties.step);
     const loop_snap = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "loop snapshot:", "paged snapshots:", "a state's bytes", "a state at a rank's half", "a state of the whole layer", "the image's parts" } }));
@@ -29,10 +32,13 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     const loop_graphs = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "loop graphs:", "loop late:", "loop open:", "window graph", "graph tail:", "rank graphs:" } }));
     b.step("test-flashnext-loop-graphs-host", "--loop-adapter at two passes: graph keys with the extra passes' Keep and scratch, the slots' pending-row logs, open under host allocation failure, without a GPU").dependOn(&loop_graphs.step);
     all.dependOn(&loop_graphs.step);
-    b.step("test-flashnext-mtp-prefill-host", "Lean MTP prefill cache bytes, poisoned outputs and eager pieces without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"Flash Next MTP lean prefill:"} })).step);
+    b.step("test-flashnext-mtp-prefill-host", "Lean MTP prefill cache bytes, poisoned outputs, eager pieces and each shape's default without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"Flash Next MTP lean prefill:"} })).step);
     const routed = b.step("test-flashnext-routed-plan-host", "One-rank routed plans exclude the shared placeholder with identical launch descriptors");
     routed.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"CUDA routed plan:"} })).step);
     all.dependOn(routed);
+    const fp8_switch = b.step("test-flashnext-fp8-switch-host", "Flash Next FP8 64-row decode-vs-prompt dispatch and bit-exact host parity");
+    fp8_switch.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"Flash Next FP8 switch:"} })).step);
+    all.dependOn(fp8_switch);
     const moe = b.step("test-moetile-host", "Shared down slot fixtures, launch dispatch and contract records without a GPU");
     all.dependOn(moe);
     moe.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{ "shared down stride", "experts FACT layout" } })).step);
@@ -47,8 +53,24 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, core: *std.Build.Module, fa
     all.dependOn(&loop_cd_run.step);
     b.step("test-flashnext-loop-contract-host", "LoopCD kernel contract: fn_loop_cd emulated on the CPU through the gates references, and its planted faults").dependOn(&loop_cd_run.step);
     b.step("test-flashnext-glue-contract-host", "The flashnext prompt contract's served row range and its state alias").dependOn(&run.step);
-    const msg_starts = b.createModule(.{ .root_source_file = b.path("zig/src/native/flashnext_message_starts_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = family.import_table.get("engine_api").? }, .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda }, .{ .name = "flashnext", .module = family } } });
-    const msg_starts_run = b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} }));
-    b.step("test-flashnext-message-starts-host", "Flash Next's proven message starts, cut plan, budget and cache-off parity").dependOn(&msg_starts_run.step);
-    all.dependOn(&msg_starts_run.step);
+    const ahead = b.step("test-flashnext-gather-ahead-host", "A prompt pass's n-gram rows gathered a pass ahead equal its own gather");
+    ahead.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{"gather ahead:"} })).step);
+    const message_starts = b.step("test-flashnext-message-starts-host", "Flash Next's message-start counts, adapters and cache-off parity in Debug and ReleaseSafe");
+    for ([_]std.builtin.OptimizeMode{ .debug, .ReleaseSafe }) |mode| {
+        const msg_starts = b.createModule(.{ .root_source_file = b.path("zig/src/native/flashnext_message_starts_test.zig"), .target = b.graph.host, .optimize = mode, .link_libc = true, .imports = &.{ .{ .name = "engine_api", .module = family.import_table.get("engine_api").? }, .{ .name = "core", .module = core }, .{ .name = "cuda", .module = cuda }, .{ .name = "flashnext", .module = family } } });
+        message_starts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = msg_starts, .filters = &.{"flashnext message starts:"} })).step);
+    }
+    all.dependOn(message_starts);
+    const gdn_vsplit = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_gdn_vsplit_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
+    const gdn_vsplit_run = b.addRunArtifact(b.addTest(.{ .root_module = gdn_vsplit }));
+    b.step("test-flashnext-gdn-vsplit-host", "Parallel-V bit-exact GDN prefill math and contract, without a GPU").dependOn(&gdn_vsplit_run.step);
+    all.dependOn(&gdn_vsplit_run.step);
+    const vs_contract = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/contract_gdn_vsplit_host.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "flashnext", .module = family } } });
+    vs_contract.addAnonymousImport("fatbin_contract_controls", .{ .root_source_file = b.addWriteFiles().add("empty-gdn-controls.fatbin", "") });
+    const vs_contract_run = b.addRunArtifact(b.addTest(.{ .root_module = vs_contract }));
+    b.step("test-flashnext-gdn-vsplit-contract-host", "Real parallel-V launch packing, complete adapter compile and independent FP32 witness without devices").dependOn(&vs_contract_run.step);
+    all.dependOn(&vs_contract_run.step);
+    const replayssm_run = b.addRunArtifact(b.addTest(.{ .root_module = family, .filters = &.{ "ReplaySSM", "lanes' DeltaNet steps" } }));
+    b.step("test-flashnext-replayssm-host", "ReplaySSM null-state, folded keeps, thresholds/wrap, partial accept, loop adapters, and pointer stability").dependOn(&replayssm_run.step);
+    all.dependOn(&replayssm_run.step);
 }

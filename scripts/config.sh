@@ -78,7 +78,7 @@ declare -A ENGRAM_SHARD_SIZE=([model-00047-of-00048.safetensors]=101535150936 [m
 
 # ---------------------------------------------------------------- upstream TensorFold engine
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-83b5b7f186570f74066f31454b43f499d54a8628}"
+TF_REF="${TF_REF:-a6a0d0906bbfc552f989a37316ed8ba85669c8b3}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 ZIG_MIRRORS="${ZIG_MIRRORS-https://zig.linus.dev/zig}"

@@ -17,7 +17,7 @@ const dim = util.dim;
 
 /// Threads per block for standard TFQ6 MoE launches (8 wave32s, 128 output rows per block).
 pub const block: u32 = 256;
-/// Threads per block for 2x8 wave-tiled fused WMMA launches (16 wave32s, BM=64 rows).
+/// Threads per block for 2x8 wave-tiled fused WMMA launches (16 wave32s, 64 or 128 rows).
 pub const block_wmma_fused: u32 = 512;
 pub const tile_rows: u32 = 128;
 
@@ -37,6 +37,10 @@ pub const Fns = struct {
     moe_gu_a8_wmma_fused: Function,
     moe_down_a8_wmma_fused: Function,
     has_wmma: bool = false,
+
+    pub fn configureWmma(fns: *Fns, chip: @import("../caps.zig").Caps, enabled: bool) void {
+        fns.has_wmma = enabled and (chip.matrix == .wmma11 or chip.matrix == .wmma12);
+    }
 
     pub fn load(m: Module) Error!Fns {
         return .{

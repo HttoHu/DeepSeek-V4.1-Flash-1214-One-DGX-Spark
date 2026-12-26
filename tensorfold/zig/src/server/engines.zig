@@ -21,7 +21,9 @@ pub fn environment(a: Allocator, args: cli.Args) !?[]const u8 {
         if (std.mem.eql(u8, backend, "xpu")) flags.xpu = true;
         if (std.mem.eql(u8, backend, "cpu")) flags.cpu = true;
     }
-    return settings.refusal(a, settings.Process{}, flags);
+    if (try @import("sys").verify_sink.startup(a, settings.Process{}, flags)) |why| return why;
+    const at: @import("sys").metal_idle_hold.Boundary = if (flags.metal) .metal_serving else .non_metal;
+    return @import("sys").metal_idle_hold.refusal(settings.rawText("TF_METAL_IDLE_RESIDENCY_HOLD"), at);
 }
 
 /// The serve flags past the common ones the backend lists (tensor parallelism, MTP, kept entries, policy).
@@ -78,7 +80,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
             return null;
         }
     }
-    if (args.record != null and !@hasDecl(native, "records")) {
+    if ((args.record != null or args.record_lens != null) and !@hasDecl(native, "records")) {
         problem.* = "--record writes rows from the CUDA engine only so far: serve without --record";
         return null;
     }
@@ -91,6 +93,21 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
             return null;
         };
         try configure(opened.engine.ctx, .{ .timeout_ns = args.stall_ns, .exit = args.stall_exit, .family = model_type });
+    }
+    const serve_autotune_env = try @import("sys").environment.read(bool, "TF_SERVE_AUTOTUNE", false);
+    const effective_autotune: api.AutoServeMode = if (args.auto_serve_tuner != .off)
+        args.auto_serve_tuner
+    else if (serve_autotune_env)
+        .canary
+    else
+        .off;
+    if (effective_autotune != .off) {
+        const configure = opened.engine.vtable.configure_auto_serve orelse {
+            problem.* = "--auto-serve-tuner / TF_SERVE_AUTOTUNE is not supported by this engine";
+            opened.close(opened.ctx);
+            return null;
+        };
+        try configure(opened.engine.ctx, effective_autotune);
     }
     return opened;
 }
@@ -122,7 +139,8 @@ pub fn released(a: Allocator, io: std.Io, dir: []const u8, model_type: []const u
             if (!special) {
                 switch (spill.shape(native.refusals, native.registry, o)) {
                     .none => {},
-                    .conversations, .spilled => |s| if (api.prompt_cache.rows.spillRoot(a) catch null) |root| spill.flags(&o, root, s),
+                    .conversations, .spilled => |s| if (api.prompt_cache.rows.spillRoot(a) catch null) |root|
+                        if (spill.take(&o, root, s, spill.volume.of(root))) |line| std.log.warn("{s}", .{line}),
                 }
             }
         }

@@ -162,9 +162,10 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
         return;
     }
     if (std.mem.eql(u8, step, "exchange_f32")) {
-        // the MoE's fp32 partial rounded to bf16, then gathered
+        // MoE fp32 partial rounded to bf16, then gathered (world=1 casts directly into recv).
         const part = c.args[0].arg.t;
         const n = numel(part);
+        if (W == 1) return k.castBf16(try r.tensorAddr(part), try r.tensorAddr(c.args[1].arg.t), n);
         const half = try f.sendBuffer(r, 2 * n);
         try k.castBf16(try r.tensorAddr(part), half, n);
         return f.comm.allGather(half, try r.tensorAddr(c.args[1].arg.t), n, .bf16, s);
@@ -172,6 +173,8 @@ pub fn glueFn(ctx: *anyopaque, r: *run.Runner, c: *const calls.Call) anyerror!vo
     if (std.mem.eql(u8, step, "kit_weights"))
         return k.kitWeights(try r.tensorAddr(c.args[0].arg.t), try r.tensorAddr(c.args[1].arg.t), numel(c.args[0].arg.t));
     if (std.mem.eql(u8, step, "kit_logits")) return k.kitLogits(try r.tensorAddr(c.args[0].arg.t), numel(c.args[0].arg.t));
+    if (std.mem.eql(u8, step, "ssd_ensure")) return @import("ssd_expert_cuda.zig").glueDecode(f, r, c);
+    if (std.mem.eql(u8, step, "ssd_ensure_release")) return @import("ssd_expert_cuda.zig").glueRelease(f, r, c);
     if (std.mem.eql(u8, step, "engram_rows")) {
         if (g) |gr| return f.engramGathered(gr, r, c);
         return f.engramRows(r, c);

@@ -5,6 +5,7 @@ const lanes = @import("lanes");
 const model = @import("model.zig");
 const halves = @import("halves.zig");
 const snap = @import("snap.zig");
+const prompt_rows = @import("prompt_rows.zig");
 const tp = @import("tp.zig");
 
 const be = lanes.backend;
@@ -15,7 +16,7 @@ const DeviceBuffer = cuda.DeviceBuffer;
 pub const ring = 1024;
 
 /// A stream's lane: its model state, the positions it holds, its last row's logits and its sampling rule.
-const Lane = struct {
+pub const Lane = struct {
     st: model.Stream,
     len: u64 = 0,
     verified: usize = 0, // the last verify window's rows, until keep rolls it back
@@ -31,6 +32,7 @@ pub const Ernie = struct {
     gpa: std.mem.Allocator,
     m: *model.Model,
     max_streams: u32,
+    parallel: usize = 1,
     lanes: std.AutoHashMapUnmanaged(*Stream, Lane) = .empty,
     host: []f32, // fp32 [vocab]: a sampled draw's row on the host
     picks: DeviceBuffer, // i32 [2][window_rows]: a greedy draw's picks, their faults
@@ -45,6 +47,7 @@ pub const Ernie = struct {
     timed: usize = 0,
     halves: bool = false, // a greedy window's head on each rank's half (TF_ERNIE55_HEAD_HALVES=0: whole)
     greedy_ms: f64 = 0, // a greedy 1-row window's ms on the halves (measure)
+    prompt_bufs: ?prompt_rows.Buffers = null, // prompt_logprobs' head passes, made at the first that asks
 
     pub fn init(gpa: std.mem.Allocator, m: *model.Model, max_streams: u32) !Ernie {
         const on = m.halves != null and try @import("sys").environment.read(bool, "TF_ERNIE55_HEAD_HALVES", true);
@@ -58,6 +61,7 @@ pub const Ernie = struct {
         while (it.next()) |e| x.drop(e.value_ptr);
         x.lanes.deinit(x.gpa);
         x.words.deinit(x.gpa);
+        if (x.prompt_bufs) |*b| b.free(x.gpa);
         x.gpa.free(x.host);
         x.picks.free();
         x.* = undefined;
@@ -67,7 +71,7 @@ pub const Ernie = struct {
         return .{ .ptr = x, .vtable = &vtable };
     }
 
-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features, .prefill_features = prefillFeatures };
+    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .prompt_rows = true, .reports_fill = true, .prepare_features = prepareFeatures, .features = features, .prefill_features = prefillFeatures };
 
     /// The round loop's facts: no draft head, windows of the lane core's copies, each stream its own round.
     pub fn facts(x: *const Ernie) lanes.Model {
@@ -119,7 +123,7 @@ pub const Ernie = struct {
     }
 
     /// A model stream of `cap` positions here and on the other rank, and its id; a refusal on either is both ranks'.
-    fn openStream(x: *Ernie, cap: usize) !struct { st: model.Stream, id: u64 } {
+    pub fn openStream(x: *Ernie, cap: usize) !struct { st: model.Stream, id: u64 } {
         x.opened += 1;
         try x.tell(.{ .open = .{ .id = x.opened, .cap = cap } });
         var st = x.m.openFor(cap);
@@ -135,19 +139,19 @@ pub const Ernie = struct {
     }
 
     /// `c` to the other rank, when there is one (it replays it as this rank runs it).
-    fn tell(x: *Ernie, c: tp.Call) !void {
+    pub fn tell(x: *Ernie, c: tp.Call) !void {
         const link = x.link orelse return;
         try tp.encode(x.gpa, c, &x.words);
         try link.send(x.words.items);
     }
 
     /// Whether `ok` on both ranks (this one's alone).
-    fn agree(x: *Ernie, ok: bool) !bool {
+    pub fn agree(x: *Ernie, ok: bool) !bool {
         const link = x.link orelse return ok;
         return link.agree(x.m.s, ok);
     }
 
-    fn close(x: *Ernie, st: *model.Stream, id: u64) void {
+    pub fn close(x: *Ernie, st: *model.Stream, id: u64) void {
         x.tell(.{ .close = .{ .id = id } }) catch {};
         x.m.close(st);
     }
@@ -243,7 +247,9 @@ pub const Ernie = struct {
         try x.lanes.put(x.gpa, s, l);
         errdefer _ = x.lanes.remove(s);
         const lp = x.lanes.getPtr(s).?;
-        if (s.reuse.saved) |p| try x.restoreKept(s, lp, @ptrCast(@alignCast(p)));
+        s.prompt_rows.clearRetainingCapacity();
+        // a prompt_logprobs pass reads every row from 0
+        if (s.prompt_logprobs == null) if (s.reuse.saved) |p| try x.restoreKept(s, lp, @ptrCast(@alignCast(p)));
         s.fill_at.store(@intCast(lp.fill.?), .monotonic);
         return lp;
     }
@@ -304,6 +310,13 @@ pub const Ernie = struct {
             end = mk; // the pass cuts a chunk at each mark
             break;
         };
+        var pass: prompt_rows.Pass = undefined;
+        if (s.prompt_logprobs) |k| {
+            if (x.prompt_bufs == null) x.prompt_bufs = try prompt_rows.Buffers.make(x.gpa, x.m);
+            pass = .{ .gpa = x.gpa, .prompt = p, .k = k, .out = &s.prompt_rows, .bufs = &x.prompt_bufs.? };
+            x.m.prompt = &pass;
+        }
+        defer x.m.prompt = null;
         try x.tell(.{ .feed = .{ .id = l.id, .ids = p[at..end] } });
         try x.m.feed(&l.st, p[at..end]);
         x.fed = s;
@@ -317,16 +330,16 @@ pub const Ernie = struct {
             return false;
         }
         try x.keepLast(l);
-        try x.holdTaps(l, p.len - 1, 1); // the prompt's last row: the drafter asks for it at the first draft
+        try x.holdTaps(l, p.len - 1, p.len - 1, 1); // the prompt's last row: the drafter asks for it at the first draft
         l.len = p.len;
         l.fill = null;
         return true;
     }
 
-    /// The model's taps of positions [start, start + n) into the lane's rows (the next call overwrites the model's).
-    fn holdTaps(x: *Ernie, l: *Lane, start: u64, n: usize) !void {
+    /// Store n tap rows at the lane's absolute start, even when the model uses a batch offset.
+    fn holdTaps(x: *Ernie, l: *Lane, at: u64, start: u64, n: usize) !void {
         const t = x.m.taps orelse return;
-        const src = t.row(@intCast(start)) orelse return error.RowsNotHeld;
+        const src = t.row(@intCast(at)) orelse return error.RowsNotHeld;
         const w = n * t.rowBytes();
         const p: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = w, .dst = l.tap.?.ptr, .dst_pitch = w, .width = w, .height = 1 };
         try x.m.d.check(x.m.d.api.cuMemcpy2DAsync_v2(&p, x.m.s.handle), "cuMemcpy2DAsync");
@@ -340,12 +353,31 @@ pub const Ernie = struct {
         while (!try x.chunk(s, l, 0)) {}
     }
 
+    const beside_decode_rows: u32 = 1024;
+
+    fn decodingBeside(x: *const Ernie, s: *const Stream) bool {
+        var it = x.lanes.iterator();
+        while (it.next()) |entry| {
+            const other = entry.key_ptr.*;
+            if (other == s or entry.value_ptr.fill != null) continue;
+            if (!other.finished and !other.paused and !other.promptOnly()) return true;
+        }
+        return false;
+    }
+
+    /// A split prompt yields sooner to live decoders. Zero leaves the cut to the model.
+    fn stepRows(x: *const Ernie, s: *const Stream, max_rows: u32) u32 {
+        if (!x.m.split or x.m.rows <= beside_decode_rows or x.lanes.count() < 2) return max_rows;
+        if (max_rows != 0 and max_rows <= beside_decode_rows) return max_rows;
+        return if (x.decodingBeside(s)) beside_decode_rows else max_rows;
+    }
+
     fn prefillStep(ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool {
         const x = self(ptr);
         const going = if (x.lanes.getPtr(s)) |l| l.fill != null else false;
         const l = if (going) x.lanes.getPtr(s).? else try x.opening(s);
         errdefer release(x, s);
-        return x.chunk(s, l, max_rows);
+        return x.chunk(s, l, x.stepRows(s, max_rows));
     }
 
     /// A cancelled pass keeps its rows so far; no prompt work runs.
@@ -377,26 +409,37 @@ pub const Ernie = struct {
         return x.drawn[@intCast(h % ring)];
     }
 
-    /// Each window's rows in one call, each drawn at its position; all stay until keep (skipped when all land).
+    pub fn validate(x: *Ernie, w: be.Window, o: be.Verified) !*Lane {
+        const n = w.rows();
+        if (w.held != 0 or w.parents != null or w.masks.len != 0 or n > x.m.heads()) return error.ChainWindows;
+        if (w.positions.len != n or o.sampled.len != n or o.drafts.len != n - 1) return error.ChainWindows;
+        const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
+        for (w.positions, 0..) |p, r| if (p != l.len + r + 1) return error.PositionMismatch;
+        return l;
+    }
+
+    pub fn finish(x: *Ernie, l: *Lane, w: be.Window, o: be.Verified, greedy: bool, tap_at: usize) !void {
+        const n = w.rows();
+        try x.holdTaps(l, tap_at, l.len, n);
+        l.len += n;
+        l.verified = n;
+        @memcpy(o.drafts, w.tokens);
+        if (greedy) try x.readHalves(o.sampled) else try x.drawRows(l, x.m.logits, w.positions[0], o.sampled);
+    }
+
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const x = self(ptr);
+        if (windows.len != out.len) return error.ChainWindows;
+        if (windows.len > 1 and x.parallel > 1) return @import("batch_serve.zig").shared(x, windows, out);
         var ids: [model.window_rows]u32 = undefined;
         for (windows, out) |w, o| {
-            const n = w.rows();
-            if (w.held != 0 or w.parents != null or w.masks.len != 0 or n > x.m.heads()) return error.ChainWindows;
-            if (w.positions.len != n or o.sampled.len != n or o.drafts.len != n - 1) return error.ChainWindows;
-            const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
-            for (w.positions, 0..) |p, r| if (p != l.len + r + 1) return error.PositionMismatch;
+            const l = try x.validate(w, o);
             ids[0] = w.pending;
-            @memcpy(ids[1..n], w.tokens);
+            @memcpy(ids[1..w.rows()], w.tokens);
             const greedy = x.halves and l.sampling == null;
-            try x.feedVerify(l.id, &l.st, ids[0..n], greedy);
+            try x.feedVerify(l.id, &l.st, ids[0..w.rows()], greedy);
             x.fed = null;
-            try x.holdTaps(l, l.len, n);
-            l.len += n;
-            l.verified = n;
-            @memcpy(o.drafts, w.tokens);
-            if (greedy) try x.readHalves(o.sampled) else try x.drawRows(l, x.m.logits, w.positions[0], o.sampled);
+            try x.finish(l, w, o, greedy, l.len);
         }
     }
 
@@ -478,3 +521,59 @@ pub const Ernie = struct {
         }
     }
 };
+
+test "split prefill: limit only beside another runnable decoder, and honor smaller limits" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var m: model.Model = undefined;
+    m.rows = 2048;
+    m.split = true;
+    var x: Ernie = .{ .gpa = gpa, .m = &m, .max_streams = 3, .host = &.{}, .picks = undefined };
+    defer x.lanes.deinit(gpa);
+    var prompt = try Stream.init(gpa, .{ .id = "prompt", .prompt = &.{1}, .max_new = 2 });
+    defer prompt.deinit(gpa);
+    var other = try Stream.init(gpa, .{ .id = "other", .prompt = &.{2}, .max_new = 2 });
+    defer other.deinit(gpa);
+    var third = try Stream.init(gpa, .{ .id = "third", .prompt = &.{3}, .max_new = 2 });
+    defer third.deinit(gpa);
+    const filling: Lane = .{ .st = undefined, .last = undefined };
+    try x.lanes.put(gpa, &prompt, filling);
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    try x.lanes.put(gpa, &other, filling);
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    x.lanes.getPtr(&other).?.fill = null;
+    for ([_]u32{ 0, 512, 1024, 2048 }, [_]u32{ 1024, 512, 1024, 1024 }) |requested, expected| {
+        try t.expectEqual(expected, x.stepRows(&prompt, requested));
+        try t.expectEqual(requested, x.stepRows(&other, requested));
+    }
+    other.paused = true;
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    other.paused = false;
+    try t.expectEqual(1024, x.stepRows(&prompt, 0));
+    m.split = false;
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    m.split = true;
+    m.rows = 1024;
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    m.rows = 2048;
+    other.finished = true;
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    try x.lanes.put(gpa, &third, filling);
+    x.lanes.getPtr(&third).?.fill = null;
+    try t.expectEqual(1024, x.stepRows(&prompt, 0));
+    const readout: lanes.readout.Spec = .{
+        .question_spans = &.{},
+        .question_types = &.{},
+        .option_spans = &.{},
+        .option_question = &.{},
+        .logits = &.{},
+    };
+    third.readout = &readout;
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    third.readout = null;
+    try t.expectEqual(1024, x.stepRows(&prompt, 0));
+    try t.expect(x.lanes.remove(&third));
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+    try t.expect(x.lanes.remove(&other));
+    try t.expectEqual(0, x.stepRows(&prompt, 0));
+}

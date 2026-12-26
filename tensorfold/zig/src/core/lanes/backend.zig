@@ -122,12 +122,20 @@ pub const Backend = struct {
         prefill: *const fn (ptr: *anyopaque, s: *Stream) anyerror!void,
         /// One prompt-pass chunk of at most `max_rows` rows when capped (0: uncapped); null: the pass runs whole.
         prefill_step: ?*const fn (ptr: *anyopaque, s: *Stream, max_rows: u32) anyerror!bool = null,
+        /// Image prompts finish in one step; a drafter uses prefill_features to receive their taps as they are filled.
+        prefill_whole_images: bool = false,
         /// Keep a cancelled partial prompt before release, between prefill_step calls; no prompt work may run.
         cancel_prefill: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!void = null,
         /// Several prompts in one pass, each as after `prefill`; false or an error leaves none prefilled.
         prefill_many: ?*const fn (ptr: *anyopaque, ss: []const *Stream) anyerror!bool = null,
         /// Prompts of at most this many tokens prefill_many takes while prompts otherwise fill by chunks (0: none).
         many_rows: u32 = 0,
+        /// Streams one prefill_many pass takes at most (0: all it is given; past its own limit it says false).
+        many_streams: u32 = 0,
+        /// prefill_many also takes prompts resuming a kept state (TF_GLM_MULTI_FILL); false: they fill by chunks.
+        many_resumed: bool = false,
+        /// Streams one prefill_many call takes at most, the rest left queued for the next (0: max_together).
+        many_max: u8 = 0,
         /// Draw the first token from the prompt's last row at `position`; a handle to it.
         first: *const fn (ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64,
         /// Feed one token and queue the draw of the next at `position` (a one-token round); a handle to it.
@@ -165,6 +173,8 @@ pub const Backend = struct {
         prompt_held: ?*const fn (ptr: *anyopaque, s: *Stream) ?u64 = null,
         /// The prompt pass handing `sink` each chunk's tapped rows as it makes them (null: features() after the pass).
         prefill_features: ?*const fn (ptr: *anyopaque, s: *Stream, taps: []const u32, sink: FeatureSink) anyerror!void = null,
+        /// Like `prefill_many`, handing `sink` each chunk's tapped rows per stream as they are computed.
+        prefill_many_features: ?*const fn (ptr: *anyopaque, ss: []const *Stream, taps: []const u32, sink: FeatureSink) anyerror!bool = null,
         /// The first token's logprob row (the prompt's last row) for a stream with `logprobs`; null: not given.
         first_row: ?*const fn (ptr: *anyopaque, s: *Stream) anyerror!Row = null,
         /// One logit per label at the row after `prompt` and, when `mass`, the vocabulary's logsumexp (decisions).

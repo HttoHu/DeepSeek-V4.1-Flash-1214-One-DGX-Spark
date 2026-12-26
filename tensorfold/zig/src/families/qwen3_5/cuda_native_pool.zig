@@ -10,8 +10,8 @@ pub fn pagedLayout(p: *anyopaque, extra: u64) ?kv_pool.Layout {
     const l: *Lanes = @ptrCast(@alignCast(p));
     if (l.page_tokens == 0) return null;
     const ring = l.ringBytes();
-    // DFlash2 and MTP count the target's taps as their own
-    const in_run = ring + if (l.draft != null or l.mtp != null) l.e.tapBytes() else 0;
+    // DFlash2, MTP and --record count the target's taps in the lane run
+    const in_run = ring + if (l.draft != null or l.mtp != null or l.record.active()) l.e.tapBytes() else 0;
     l.extra = @intCast(extra -| in_run);
     return pages_mod.layout(l.e, l.capacity, l.page_tokens, ring, l.extra);
 }
@@ -29,5 +29,5 @@ pub fn attach(p: *anyopaque, streams: u32, pages: usize) !void {
         if (l.mtp) |m| m.ring_of = .{ .ctx = l, .area = Lanes.ringOf, .all = l.engine_paged };
     }
     if (l.share_snaps > 0 and streams > 0) l.prefix = try prefix_mod.Prefix.init(l.gpa, l.e, l.pages.?, l.share_snaps);
-    if (l.prefix != null and prefix_mod.fewSnapshots(l.share_snaps, streams + 1)) std.log.warn("TF_QWEN_KV_SHARE={d} keeps under 4 recurrent-state snapshots a stream at --parallel {d}: live streams evict each other's before a resume; set it to {d} or more", .{ l.share_snaps, streams + 1, 4 * (streams + 1) });
+    if (l.prefix != null and prefix_mod.fewSnapshots(l.share_snaps, streams + 1)) std.log.warn("TF_QWEN_KV_SHARE={d} keeps under {d} recurrent-state snapshots a stream at --parallel {d}: live streams evict each other's before a resume; set it to {d} or more", .{ l.share_snaps, prefix_mod.perStream(), streams + 1, prefix_mod.perStream() * (streams + 1) });
 }

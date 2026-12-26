@@ -25,8 +25,13 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8) !cfg.Config {
     const d = try dsa.parse(gpa, json);
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, json, .{});
     defer parsed.deinit();
-    const t = parsed.value.object;
-    try cfg.activation(t, t);
+    if (parsed.value != .object) return error.BadConfig;
+    return fromText(parsed.value.object, parsed.value.object, d);
+}
+
+/// `d` and the fields of `t` past it, with the quantization block of `root` (full GLM-5.3: the same object).
+pub fn fromText(root: std.json.ObjectMap, t: std.json.ObjectMap, d: dsa.Config) !cfg.Config {
+    try cfg.activation(root, t);
     // interleaved rope pairs in the latent's and the indexer's roped dims are what the kernels take
     if (!try flag(t, "rope_interleave", true) or !try flag(t, "indexer_rope_interleave", true)) return error.UnsupportedRope;
     if (try flag(t, "tie_word_embeddings", false)) return error.UnsupportedGlmShape;
@@ -70,11 +75,12 @@ pub fn parse(gpa: std.mem.Allocator, json: []const u8) !cfg.Config {
         .eos_n = d.eos_n,
         .mla = .empty,
     };
-    if (cfg.quantBlock(t)) |q| if (q.get("quant_method")) |m| if (m == .string and std.mem.eql(u8, m.string, "exl3")) {
+    if (cfg.quantBlock(root)) |q| if (q.get("quant_method")) |m| if (m == .string and std.mem.eql(u8, m.string, "exl3")) {
         c.head_unit = 128;
         c.exl3 = true;
         if (q.get("codebook")) |book| c.exl3_mul1 = book == .string and std.mem.eql(u8, book.string, "mul1");
     };
+    if (c.layers > cfg.max_layers or c.mtp > cfg.max_layers - c.layers) return error.BadConfig;
     for (0..c.layers + c.mtp) |i| c.mla.set(i);
     for (0..c.layers) |i| if (!d.full.isSet(i)) c.shared.set(i);
     var eos_in = true;
@@ -204,4 +210,25 @@ test "full GLM-5.3 at TP=3: each layer's expert rows tile 2048 once; the 768-row
     try testing.expectEqual(@as(usize, 768), (try shard.Share.of(&c, 2, 3)).moeMost(&c));
     const flash = cfg.Config{};
     try testing.expectEqual((try shard.Share.of(&flash, 0, 3)).moe, try (try shard.Share.of(&flash, 0, 3)).moeAt(&flash, 7));
+}
+
+test "config_dsa refuses wrong JSON types and wrapped layer totals as BadConfig" {
+    const gpa = testing.allocator;
+    const small = try dsaConfig(gpa, 4, 1, 16, 8192);
+    defer gpa.free(small);
+    try testing.expectError(error.BadConfig, parse(gpa, "[1]"));
+    try testing.expectError(error.BadConfig, of(gpa, "[1]"));
+    for ([_][2][]const u8{
+        .{ "\"eos_token_id\": [8190]", "\"eos_token_id\": [\"a\"]" },
+        .{ "\"n_group\": 1", "\"n_group\": []" },
+    }) |c| {
+        const bad = try std.mem.replaceOwned(u8, gpa, small, c[0], c[1]);
+        defer gpa.free(bad);
+        try testing.expectError(error.BadConfig, parse(gpa, bad));
+    }
+    const big = try dsaConfig(gpa, 1000, 1, 16, 8192);
+    defer gpa.free(big);
+    const wrapped = try std.mem.replaceOwned(u8, gpa, big, "\"num_nextn_predict_layers\": 1", "\"num_nextn_predict_layers\": 4294966296");
+    defer gpa.free(wrapped);
+    try testing.expectError(error.BadConfig, parse(gpa, wrapped));
 }

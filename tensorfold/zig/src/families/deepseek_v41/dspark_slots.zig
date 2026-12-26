@@ -133,21 +133,31 @@ pub const SlotPass = struct {
     pub const scr_mem = scr_acc + 48;
     pub const scr_len = scr_mem + 16 * 48;
 
+    /// Multi-slot DSpark pass options: pin batch-invariant dispatch so slot grouping preserves solo order.
+    pub fn slotOptions(f: *const fwd.Forward) @import("block.zig").Options {
+        var o = f.opts;
+        o.batch_invariant = true;
+        o.preserve_grouped_dense = true;
+        o.mhc_pf_rows = 0;
+        return o;
+    }
+
     /// The roles several-slot passes add to the forward's plan: stacked rings, each pass size's statics and rows.
     pub fn plan(a: std.mem.Allocator, f: *const fwd.Forward, p: *buffers.Plan, nslots: u32, group: u32) !void {
         const block = f.cfg.dspark_block;
+        const so = slotOptions(f);
         const pf = try portfolioFromEnv(block);
         const eff_group = effectiveWideGroup(group, block, if (pf.any_narrow) @max(pf.narrow, 1) else 0);
-        for (1..eff_group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(block), @intCast(k), nslots));
+        for (1..eff_group + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, so, @intCast(block), @intCast(k), nslots));
         for (1..6) |w| {
             const wu: u32 = @intCast(w);
             if (!pf.widths[w] or wu == block) continue;
             const wg = narrowGroup(nslots, wu);
-            for (1..wg + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(wu), @intCast(k), nslots));
+            for (1..wg + 1) |k| try p.add(try emit.emitPassSlots(a, f.cfg, f.widths, so, @intCast(wu), @intCast(k), nslots));
         }
-        if (f.opts.r1 and f.opts.format != .release_fp8 and (pf.widths[3] or block == 3)) {
+        if (so.r1 and so.format != .release_fp8 and (pf.widths[3] or block == 3)) {
             const cg = @min(@min(nslots, 4), narrowGroup(nslots, 3));
-            for (1..cg + 1) |k| try p.add(try emit.emitPassSlotsCompact(a, f.cfg, f.widths, f.opts, 3, 2, @intCast(k), nslots));
+            for (1..cg + 1) |k| try p.add(try emit.emitPassSlotsCompact(a, f.cfg, f.widths, so, 3, 2, @intCast(k), nslots));
         }
         // the overlapped ingests' own scratch, at a row window's most rows a slot
         const ovl = try overlapFromEnv();
@@ -259,7 +269,8 @@ pub const SlotPass = struct {
         @memset(x.valid, 0);
         const a = x.arena.allocator();
         x.programs = try a.alloc([]const calls.Call, eff_group);
-        for (x.programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(n), @intCast(k), nslots);
+        const so = slotOptions(f);
+        for (x.programs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, so, @intCast(n), @intCast(k), nslots);
         if (n >= 1 and n < x.programs_by_w.len) {
             x.programs_by_w[n] = x.programs;
             x.group_by_w[n] = eff_group;
@@ -269,7 +280,7 @@ pub const SlotPass = struct {
             if (!pf.widths[w] or wu == f.cfg.dspark_block) continue;
             const wg = narrowGroup(nslots, wu);
             const pgs = try a.alloc([]const calls.Call, wg);
-            for (pgs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, f.opts, @intCast(wu), @intCast(k), nslots);
+            for (pgs, 1..) |*pg, k| pg.* = try emit.emitPassSlots(a, f.cfg, f.widths, so, @intCast(wu), @intCast(k), nslots);
             x.programs_by_w[w] = pgs;
             x.group_by_w[w] = wg;
             if (wu == narrow) x.narrow_programs = pgs;
@@ -277,11 +288,11 @@ pub const SlotPass = struct {
         if (pf.any_narrow) {
             std.log.scoped(.dsv41).info("slot drafts: width portfolio enabled (W1={} W2={} narrow={d} wide={d} force_w={d} emit_j={d})", .{ pf.widths[1], pf.widths[2], narrow, n, pf.force_w, pf.emit_j });
         }
-        if (f.opts.r1 and f.opts.format != .release_fp8 and (pf.widths[3] or f.cfg.dspark_block == 3)) {
+        if (so.r1 and so.format != .release_fp8 and (pf.widths[3] or f.cfg.dspark_block == 3)) {
             const cg = @min(@min(nslots, 4), x.activeGroup(3));
             if (cg > 0) {
                 const cpgs = try a.alloc([]const calls.Call, cg);
-                for (cpgs, 1..) |*pg, k| pg.* = try emit.emitPassSlotsCompact(a, f.cfg, f.widths, f.opts, 3, 2, @intCast(k), nslots);
+                for (cpgs, 1..) |*pg, k| pg.* = try emit.emitPassSlotsCompact(a, f.cfg, f.widths, so, 3, 2, @intCast(k), nslots);
                 x.compact_w3j2 = cpgs;
             }
         }

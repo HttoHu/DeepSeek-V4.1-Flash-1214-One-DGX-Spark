@@ -9,6 +9,7 @@
 
 #define DSV41_X3SEG_NO_TORCH          // x3seg.cu's device code only (its tables, helpers and statements)
 #include "x3seg.cu"
+#include "common/cp_async.cuh"
 #ifndef DSV41_DENSE3_NO_TORCH         // the kernels alone (nvcc without torch)
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -69,7 +70,7 @@ template <int GW>
 __device__ __forceinline__ void load_group(const uint32_t* lane_base, uint32_t (&R)[GW]) {
 #pragma unroll
     for (int c = 0; c < GW / 4; ++c) {
-        const uint4 u = __ldg(reinterpret_cast<const uint4*>(lane_base + c * 128));
+        const uint4 u = tf_common::ld_nc_evict_first(reinterpret_cast<const uint4*>(lane_base + c * 128));
         R[4 * c] = u.x; R[4 * c + 1] = u.y; R[4 * c + 2] = u.z; R[4 * c + 3] = u.w;
     }
 }

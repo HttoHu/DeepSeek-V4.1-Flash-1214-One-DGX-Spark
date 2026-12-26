@@ -202,8 +202,9 @@ pub fn Dense(comptime R: type) type {
             return x.tap_layers.len * x.m.g.hidden * 2;
         }
 
+        /// A drafted stream's first token goes out before the drafter's first block (no drafter: nothing changes).
         pub fn backend(x: *D) be.Backend {
-            return .{ .ptr = x, .vtable = &vtable };
+            return .{ .ptr = x, .vtable = &vtable, .first_before_draft = true };
         }
 
         const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .prefill_features = prefillFeatures, .cancel_prefill = cancelPrefill, .prepare_features = prepareFeatures, .features = featuresFn, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true };
@@ -286,16 +287,16 @@ pub fn Dense(comptime R: type) type {
             const l = got.value_ptr;
             errdefer x.dropLane(s);
             try x.reach(l, p.len);
-            if (s.images.len > 0) try x.encodeImages(s, l);
+            s.cached = 0;
+            l.fill = try x.resumeAt(s, l.slot, p.len);
+            s.fill_at.store(@intCast(l.fill.?), .monotonic);
+            if (s.images.len > 0) try x.encodeImages(s, l, l.fill.?);
             l.sampled = false;
             if (s.sampling) |sp| if (sp.temperature > 0) {
                 const r = cuda.sample.Rule.from(lanes.gpu_rule.rule(sp));
                 try mdl.put(x.d, x.e.s, l.rule, std.mem.asBytes(&r));
                 l.sampled = true;
             };
-            s.cached = 0;
-            l.fill = try x.resumeAt(s, l.slot, p.len);
-            s.fill_at.store(@intCast(l.fill.?), .monotonic);
             return l;
         }
 
@@ -323,12 +324,14 @@ pub fn Dense(comptime R: type) type {
             } else return error.DenseTextOnly;
         }
 
-        /// The lane begins: its images through the tower in order, into its slot's feature rows.
-        fn encodeImages(x: *D, s: *const Stream, l: *Lane) !void {
+        /// Encode images past `skip_before` through the tower into the slot's feature rows.
+        fn encodeImages(x: *D, s: *const Stream, l: *Lane, skip_before: usize) !void {
             if (Tower) |T| {
                 l.held.deinit(x.gpa);
-                l.held = try Held.init(x.gpa, s.images, x.feats.items[l.slot].ptr, x.m.g.hidden);
-                try l.held.encode(T, x.tower.?, x.e.s, s);
+                const uncached = Held.after(s.images, skip_before);
+                if (uncached.len == 0) return;
+                l.held = try Held.init(x.gpa, uncached, x.feats.items[l.slot].ptr, x.m.g.hidden);
+                try l.held.encodeSlice(T, x.tower.?, x.e.s, uncached, s);
             } else return error.DenseTextOnly;
         }
 

@@ -34,12 +34,20 @@ NON_ZIG_TOOLS = {
     "tools/ci_local.py",
     "tools/perf_receipt.py",
     "tools/pr_check.py",
+    "tools/pr_check_exact.py",
+    "tools/pr_check_lexer.py",
+    "tools/pr_check_pins.py",
     "tools/receipt_prompts.json",
+    "tools/test_ci_container_docs.py",
     "tools/test_ci_local.py",
+    "tools/test_ci_perf_golden.py",
     "tools/test_ci_scope.py",
     "tools/test_ci_workflow_conditions.py",
     "tools/test_perf_receipt.py",
     "tools/test_pr_check.py",
+    "tools/test_zero_lossy_bypasses.py",
+    "tools/test_zero_lossy_gate.py",
+    "tools/verify_perf_golden.py",
 }
 NON_ZIG_GITHUB = {".github/FUNDING.yml", ".github/pull_request_template.md",
                   ".github/atc.json", ".github/atc-exchange.json", ".github/atc-presence.json"}
@@ -132,8 +140,8 @@ def changed_paths(root, base=None, include_untracked=False):
         return []
     mb = subprocess.run(["git", "-C", str(root), "merge-base", "--", ref, "HEAD"],
                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout.decode().strip()
-    diff = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z", "--no-ext-diff", mb, "--"],
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
+    diff = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "--no-renames", "-z", "--no-ext-diff",
+                           mb, "--"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True).stdout
     paths = [p.decode("utf-8", "surrogateescape") for p in diff.split(b"\0") if p]
     if include_untracked:
         extra = subprocess.run(["git", "-C", str(root), "ls-files", "-z", "--others", "--exclude-standard"],

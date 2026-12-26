@@ -84,7 +84,7 @@ pub fn plainOf(spec: GroupSpec) ?NativeSpec {
         .engram_wkv => "engram.wkv.weight",
         else => return null,
     };
-    // `.half` is the indexer weights_proj's own storage rule: bf16 or fp16 in the pack, bf16 values in the forward
+    // `.half`: bf16 or fp16 in the pack; named.zig's rule for each suffix gives the values the forward holds
     return NativeSpec.m(suffix, .half, spec.n, spec.k);
 }
 

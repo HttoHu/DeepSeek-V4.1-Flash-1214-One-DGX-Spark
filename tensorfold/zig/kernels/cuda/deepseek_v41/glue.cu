@@ -1318,3 +1318,5 @@ dsv41_vis_span(const uint16_t* __restrict__ FEAT, const uint16_t* __restrict__ D
 }
 
 }  // namespace dsv41_glue
+
+#include "engram_fuse_dec.cuh"

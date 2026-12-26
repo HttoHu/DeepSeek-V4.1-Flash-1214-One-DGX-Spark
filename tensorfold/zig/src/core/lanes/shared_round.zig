@@ -39,6 +39,7 @@ pub const Open = struct {
     sampled: bool,
     calibration: bool,
     round_ctx: u8,
+    work_clock_started: bool,
 };
 
 /// A round observer's abort (attribution builds), for a round that failed after `open`.
@@ -65,11 +66,12 @@ pub fn open(e: *Engine, entries: []*Stream, comptime independent: bool, comptime
     var plans = try a.alloc(Plan, entries.len);
     for (entries, plans) |s, *p| p.* = try win.plan(e, s, null);
     const sampled = win.anySampled(plans);
-    const calibration = independent and try @import("shared_price.zig").calibrate(e, plans);
+    const calibration = independent and e.cfg.k.lane_depth == 0 and try @import("shared_price.zig").calibrate(e, plans);
     if (calibration) {
         for (plans) |*p| try @import("window_cut.zig").prefix(a, p, 0);
     } else try win.allocate(e, plans);
-    try @import("grammar_parallel.zig").constrain(e, plans);
+    try @import("grammar_parallel.zig").run(e, plans, calibration);
+    for (plans) |*p| try @import("window_cut.zig").applyDraftBudget(a, p.stream, p);
     var windows = try a.alloc(be.Window, plans.len);
     var out = try a.alloc(be.Verified, plans.len);
     var total: u64 = 0;
@@ -79,7 +81,18 @@ pub fn open(e: *Engine, entries: []*Stream, comptime independent: bool, comptime
         total += w.rows();
     }
     if (!try @import("outgrown.zig").shared(e, &plans, &windows, &out, &total)) return null;
-    return .{ .entries = entries, .plans = plans, .windows = windows, .out = out, .total = total, .sampled = sampled, .calibration = calibration, .round_ctx = ctx.ofPlans(plans) };
+    const round_ctx = ctx.ofPlans(plans);
+    return .{
+        .entries = entries,
+        .plans = plans,
+        .windows = windows,
+        .out = out,
+        .total = total,
+        .sampled = sampled,
+        .calibration = calibration,
+        .round_ctx = round_ctx,
+        .work_clock_started = measured and ctx_before == round_ctx and sampled_before == sampled,
+    };
 }
 
 /// The verified round concluded: each window committed, heads drafted, caches kept; `timed` prices it (one in flight).
@@ -104,18 +117,24 @@ pub fn close(e: *Engine, round: *const Open, comptime independent: bool, comptim
     for (whos, heads.items) |*w, i| w.* = win.who(plans[i].stream);
     const budgets = try a.alloc(i64, heads.items.len);
     const next_ctx = ctx.ofPlans(plans);
-    if (calibration)
+    // A zero-depth request still absorbs verified rows for a stream that later runs alone.
+    const lanes = e.cfg.k.lane_depth > 0;
+    if (calibration or !e.cfg.shared_heads)
         @memset(budgets, 0)
+    else if (lanes)
+        try @import("lane_depth.zig").budgets(e, plans, heads.items, budgets)
     else if (e.cfg.allocate_shared_drafts)
         try @import("shared_drafts.zig").budgets(e, plans, heads.items, budgets)
     else if (independent)
         try e.rule.budgetsForAt(whos, win.probe(e), sampled, budgets, plans.len, next_ctx)
     else
         try e.rule.budgetsForAt(whos, win.probe(e), sampled, budgets, whos.len, next_ctx);
-    if (!calibration) try @import("shared_reprobe.zig").apply(e, plans, heads.items, budgets);
+    if (!calibration and !lanes) try @import("shared_reprobe.zig").apply(e, plans, heads.items, budgets);
+    if (!calibration and !lanes) @import("shared_drafts.zig").pairCap(e.cfg.pair_drafts, budgets);
     const ids = try a.alloc(ev.Value, heads.items.len);
     for (ids, heads.items) |*id, i| id.* = str(plans[i].stream.id);
     try trail.event(e, &.{ f("ev", str("budgets")), f("streams", .{ .list = ids }), f("depths", .{ .i64s = budgets }) });
+    const held = try a.dupe(i64, budgets); // the depths the holds took once resolved (serial drafts below)
     if (heads.items.len > 0 and e.cfg.draft_streams) {
         // every stream's head in one batch (the backend drafts a depth for all of them at once)
         const requests = try a.alloc(be.DraftRequest, heads.items.len);
@@ -125,11 +144,28 @@ pub fn close(e: *Engine, round: *const Open, comptime independent: bool, comptim
         }
         try ask(e, requests);
     } else {
-        for (heads.items, budgets) |i, d| try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
+        // heads granted no drafts hold nothing: one call reads all their kept rows (serial heads still hold apart)
+        var zero: usize = 0;
+        for (budgets) |d| zero += @intFromBool(d == 0);
+        if (e.cfg.zero_streams and zero > 1) {
+            const requests = try a.alloc(be.DraftRequest, zero);
+            var n: usize = 0;
+            for (heads.items, budgets) |i, d| if (d == 0) {
+                const s = plans[i].stream;
+                s.held_levels = 0; // as a lone request's: no head levels drafted for its next window
+                requests[n] = .{ .stream = s, .follow = outcomes[i].follow, .rows = outcomes[i].path, .start = plans[i].position, .position = s.cache_len + 1, .depth = 0 };
+                n += 1;
+            };
+            try ask(e, requests);
+        }
+        for (heads.items, budgets, held) |i, d, *h| if (d != 0 or zero <= 1 or !e.cfg.zero_streams) {
+            h.* = try e.draftLate(plans[i].stream, plans[i].position, outcomes[i].follow, outcomes[i].path, d);
+        };
     }
-    if (e.cfg.root_copies) for (heads.items, budgets) |i, *d| {
-        if (plans[i].stream.next) |held| if (held.count == 0) {
+    if (e.cfg.root_copies) for (heads.items, budgets, held) |i, *d, *h| {
+        if (plans[i].stream.next) |next| if (next.count == 0) {
             d.* = 0;
+            h.* = 0;
         };
     };
     try e.backend.keep(windows, paths);
@@ -137,17 +173,32 @@ pub fn close(e: *Engine, round: *const Open, comptime independent: bool, comptim
         // the drafts budgets priced past each stream's first are no part of the round's overhead
         var steps: i64 = 0;
         for (budgets) |d| steps = if (e.cfg.draft_streams and depth.pricedBatched()) @max(steps, d - 1) else steps + @max(0, d - 1);
-        const ms = e.clock.elapsedMs(.overhead) - e.cfg.draft_step_ms * @as(f64, @floatFromInt(steps));
+        const round_ms = e.clock.elapsedMs(.overhead);
+        const ms = round_ms - e.cfg.draft_step_ms * @as(f64, @floatFromInt(steps));
         try trail.event(e, &.{ f("ev", str("overhead")), f("streams", int(plans.len)), f("rows", int(total)), f("ms", ev.bits(ms)) });
         // the log covers both grant paths; only the plain guard's price observes them
-        const head_ms = e.rule.pricedHeadMs(budgets);
-        if (try price_log.enabled(e)) try price_log.round(e, plans, windows, .{ .trial = calibration, .sampled = sampled, .ctx_bucket = round_ctx, .ms = ms, .head_ms = head_ms, .heads = heads.items, .depths = budgets });
+        const head_ms = e.rule.pricedHeadMs(e.rule.heldDepths(budgets, held));
+        if (try price_log.enabled(e)) try price_log.round(e, plans, windows, outcomes, .{
+            .trial = calibration,
+            .sampled = sampled,
+            .ctx_bucket = round_ctx,
+            .ms = ms,
+            .head_ms = head_ms,
+            .round_ms = round_ms,
+            .heads = heads.items,
+            .depths = budgets,
+        });
         if (independent) {
             var plain = total == plans.len;
             for (budgets) |d| plain = plain and d == 0;
             try e.rule.observeSharedPriceAt(@intCast(plans.len), round_ctx, total, ms, sampled, head_ms, plain, calibration);
+            if (round.work_clock_started and !calibration and plans.len == entries.len and @import("shared_verify.zig").eligible(e, plans)) {
+                var committed: u64 = 0;
+                for (outcomes) |o| committed += @intCast(o.got.len);
+                e.rule.shared_price.observeWork(plans.len, round_ctx, committed, round_ms);
+            }
         }
-        try e.rule.observeOverheadAt(@intCast(plans.len), round_ctx, total, ms, sampled, e.rule.headMs(budgets));
+        try e.rule.observeOverheadAt(@intCast(plans.len), round_ctx, total, ms, sampled, e.rule.headMs(e.rule.heldDepths(budgets, held)));
     }
     if (e.backend.round_observer != null) e.backend.observed(paths);
     if (comptime @import("profile").round_attribution.enabled) if (e.clock.vtable.policy != null) {

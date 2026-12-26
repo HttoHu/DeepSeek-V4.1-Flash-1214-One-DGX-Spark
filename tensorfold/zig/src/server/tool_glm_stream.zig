@@ -44,8 +44,8 @@ pub const Glm = struct {
 };
 
 /// The complete envelope's end, using the final parser's closer rules and no header-length cutoff.
-pub fn complete(g: *Glm, text: []const u8) ?usize {
-    return (g.closer.next(text) orelse return null) + call_close.len;
+pub fn complete(g: *Glm, text: []const u8, final: bool) ?usize {
+    return (g.closer.next(text, final) orelse return null) + call_close.len;
 }
 
 /// JSON-led, Gemma and XML payloads keep their existing streaming and length-cut paths.
@@ -242,7 +242,8 @@ fn value(s: anytype, text: []const u8, out: *std.ArrayList(Value)) Allocator.Err
     if (std.mem.indexOfPos(u8, text, from, key_open)) |next| if (found == null or next < found.?) return .unstreamable;
     const tail = text[@min(s.glm.value_from, text.len)..];
     const held = @max(reply_text.partialTag(tail, value_close), reply_text.partialTag(tail, key_open));
-    const end = if (found) |e| e else text.len - held;
+    const raw_end = if (found) |e| e else text.len - held;
+    const end = if (found != null or s.typed or raw_end <= s.glm.value_sent) raw_end else s.glm.value_sent + @import("tool_stream_utf8.zig").completePrefix(text[s.glm.value_sent..raw_end]);
     try sendValue(s, text, end, out);
     if (found == null) {
         s.glm.value_scanned = text.len;

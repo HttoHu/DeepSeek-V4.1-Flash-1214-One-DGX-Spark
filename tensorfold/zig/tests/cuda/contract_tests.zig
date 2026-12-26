@@ -3,7 +3,6 @@ const std = @import("std");
 const cuda = @import("cuda");
 const core = @import("core");
 const nemotron = @import("nemotron");
-const options = @import("contract_options");
 const check = @import("check.zig");
 const rows_k = @import("contract_rows.zig");
 const dense_rows_k = @import("contract_dense_rows.zig");
@@ -63,9 +62,6 @@ const fn_groups_k = @import("contract_flashnext_groups.zig");
 const q35_contiguous = @import("contract_q35_contiguous.zig");
 const g = core.contract.gates;
 const kk = cuda.kernels;
-const images = struct {
-    pub const controls align(16) = @embedFile("fatbin_contract_controls").*;
-};
 /// Gates 1-4 on every registered CUDA kernel and each control at its own gate, then gate 5; `args`: contract_shard.zig.
 pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
     const opt = try @import("contract_shard.zig").parse(gpu.gpa, args);
@@ -76,11 +72,10 @@ pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
     const t = try registered(gpu, opt, &t0, &listed);
     try @import("contract_finish.zig").run(gpu, opt, t, listed, t0);
 }
-// The registered owners and modules end here, before the standalone suites allocate their working sets.
 fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i96, listed: *usize) !g.Tally {
     const a = gpu.gpa;
     if (!kk.available) return error.BuiltWithoutKernels;
-    if (!options.controls) {
+    if (!@import("contract_options").controls) {
         std.debug.print("FAIL kernel-contract: the controls are built only with -Dnvcc; without them no gate is proven\n", .{});
         return error.TestFailed;
     }
@@ -91,7 +86,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     var mods: [8]cuda.Module = undefined;
     var loaded: usize = 0;
     defer for (mods[0..loaded]) |*m| m.unload();
-    for ([_][]const u8{ kk.nemotron_route, kk.qmm_group, kk.qmm_prefill, kk.lane_gemv, kk.affine4_pack, &images.controls, kk.experts, kk.nemotron_mamba }, 0..) |img, i| {
+    for ([_][]const u8{ kk.nemotron_route, kk.qmm_group, kk.qmm_prefill, kk.lane_gemv, kk.affine4_pack, &@import("contract_control_image.zig").controls, kk.experts, kk.nemotron_mamba }, 0..) |img, i| {
         mods[i] = try cuda.Module.load(gpu.d, img);
         loaded += 1;
     }
@@ -109,11 +104,16 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     defer lane_reduce.unload();
     var sk1 = try @import("contract_qmmf_sk1.zig").Registrations.init(gpu, s, lane, &prompt);
     defer sk1.deinit();
+    var prefill_v2 = try @import("contract_nvfp4_prefill.zig").Registrations.init(gpu, s, &prompt);
+    defer prefill_v2.deinit();
     var rank_sum = try cuda.rank_scatter.RankScatter.load(gpu.d);
     defer rank_sum.unload();
     var kernels: std.ArrayList(g.Kernel) = .empty;
     defer kernels.deinit(a);
+    const gumbel = try @import("contract_dsv41_gumbel.zig").Set.init(gpu, s, a, &kernels);
+    defer gumbel.deinit();
     try sk1.append(a, &kernels);
+    try prefill_v2.append(a, &kernels);
     const exact_tiles = try @import("contract_qmmf_exact.zig").Registrations.create(a, gpu, s, lane, cap, &kernels);
     defer exact_tiles.destroy(a);
     var vit = try cuda.vit.Kernels.load(gpu.d);
@@ -390,7 +390,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     defer situ_acts.destroy();
     var gemma_ops: @import("contract_gemma_ops.zig").Group = .{};
     defer gemma_ops.deinit();
-    try gemma_ops.init(gpu, s, &act_rows, &vit, &round_fns, mods[5]);
+    try gemma_ops.init(gpu, s, &act_rows, &vit, &round_fns, mods[5], &affine4);
     try gemma_ops.append(a, &kernels);
     var vit_g4 = try vit_g4_group.Group.init(gpu, s, &vit, mods[5]);
     defer vit_g4.deinit();
@@ -577,11 +577,17 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     defer mtp_rows.destroy();
     const weight_only = try @import("contract_weight_only_suite.zig").Suite.create(a, gpu, s, &kernels);
     defer weight_only.destroy(a);
+    const q4wide = try @import("contract_q4wide.zig").Suite.create(gpu, s, mods[6], try @import("contract_limits.zig").image("q4wide_fp8"), &kernels);
+    defer q4wide.destroy();
+    const dense = try @import("contract_q4wide_dense.zig").Suite.create(gpu, s, try @import("contract_limits.zig").image("q4wide_dense"), &weight_only.kernels, &kernels);
+    defer dense.destroy();
     var ink2_dflash2: @import("contract_inkling2_dflash2_set.zig").Set = undefined;
     try ink2_dflash2.init(gpu, s, &mods[5], &kernels);
     defer ink2_dflash2.deinit();
     const families = try @import("contract_family_sets.zig").Sets.init(gpu, s, mods[5], a, &kernels, &affine4, cap);
     defer families.deinit();
+    const tfq3_prompt = try @import("contract_tfq3_prompt.zig").Group.create(a, gpu, s, &kernels);
+    defer tfq3_prompt.destroy();
     if (opt.words.len == 0) try families.repetition.group.verifyExtraCases();
     // int4's gates are family registrations, so `kernel-contract int4` selects them; the skipped-slot check is not one
     const int4 = try @import("contract_int4_run.zig").Set.init(gpu, s, a, &kernels);

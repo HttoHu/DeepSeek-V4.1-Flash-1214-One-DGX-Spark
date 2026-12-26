@@ -13,6 +13,7 @@ pub const Entry = struct {
     taps: []u16,
     logits: ?[]f32,
     tick: u64 = 0,
+    replay: bool = false,
 
     fn size(e: *const Entry) u64 {
         return e.ids.len * 4 + e.bytes.len + e.taps.len * 2 + if (e.logits) |l| l.len * 4 else 0;
@@ -64,6 +65,12 @@ const Run = struct {
     }
 };
 
+/// One run restored: the entry's bytes, then zeroes to the end of `dst` (the run at the old high, if longer).
+fn restoreRun(dst: []u8, src: []const u8) void {
+    @memcpy(dst[0..src.len], src);
+    @memset(dst[src.len..], 0);
+}
+
 /// Zeroes what a state of up to `high` positions may have written: a reused slot reads as a new one.
 pub fn clear(c: *const Config, slot: *const kv.Slot, high: u64) void {
     var buf: [4 * 64]Run = undefined;
@@ -96,13 +103,18 @@ pub const Store = struct {
         return st.cap > 0;
     }
 
-    /// The longest entry that starts `ids`: shorter than them, or as long with the choice's logits.
-    pub fn best(st: *Store, ids: []const u32) ?*Entry {
+    /// The longest entry matching `replay` that starts `ids`: shorter than them, or as long with logits.
+    pub fn best(st: *Store, ids: []const u32, replay: bool) ?*Entry {
         var out: ?*Entry = null;
         for (st.entries.items) |e| {
-            if (e.ids.len > ids.len or !std.mem.eql(u32, e.ids, ids[0..e.ids.len])) continue;
-            if (e.ids.len == ids.len and e.logits == null) continue;
-            if (out == null or e.ids.len > out.?.ids.len) out = e;
+            if (e.replay != replay) continue;
+            const n = e.ids.len;
+            if (n > ids.len) continue;
+            if (out) |cur| if (n <= cur.ids.len) continue;
+            if (n == ids.len and e.logits == null) continue;
+            if (n > 0 and (e.ids[n - 1] != ids[n - 1] or e.ids[0] != ids[0])) continue;
+            if (!std.mem.eql(u32, e.ids, ids[0..n])) continue;
+            out = e;
         }
         if (out) |e| {
             st.tick += 1;
@@ -111,15 +123,19 @@ pub const Store = struct {
         return out;
     }
 
-    /// The slot's state after `ids` kept (the oldest entries make room); one entry a distinct `ids`.
-    pub fn save(st: *Store, c: *const Config, slot: *const kv.Slot, ids: []const u32, ring: []const u16, logits: ?[]const f32) !void {
+    /// The slot's state after `ids` kept (the oldest entries make room); one entry a distinct `(ids, replay)`.
+    pub fn save(st: *Store, c: *const Config, slot: *const kv.Slot, ids: []const u32, ring: []const u16, logits: ?[]const f32, replay: bool) !void {
         if (!st.on() or ids.len == 0) return;
         st.tick += 1;
-        for (st.entries.items) |e| if (std.mem.eql(u32, e.ids, ids)) {
+        for (st.entries.items) |e| if (e.replay == replay and std.mem.eql(u32, e.ids, ids)) {
             e.tick = st.tick;
             if (e.logits != null or logits == null) return;
+            const add_bytes: u64 = logits.?.len * 4;
+            if (e.size() + add_bytes > st.cap) return;
+            while (st.held + add_bytes > st.cap and st.entries.items.len > 1) st.evict();
+            if (st.held + add_bytes > st.cap) return;
             e.logits = try st.a.dupe(f32, logits.?);
-            st.held += logits.?.len * 4;
+            st.held += add_bytes;
             return;
         };
         var buf: [4 * 64]Run = undefined;
@@ -131,7 +147,7 @@ pub const Store = struct {
         while (st.held + size > st.cap) st.evict();
         const e = try st.a.create(Entry);
         errdefer st.a.destroy(e);
-        e.* = .{ .ids = try st.a.dupe(u32, ids), .bytes = undefined, .taps = undefined, .logits = null, .tick = st.tick };
+        e.* = .{ .ids = try st.a.dupe(u32, ids), .bytes = undefined, .taps = undefined, .logits = null, .tick = st.tick, .replay = replay };
         errdefer st.a.free(e.ids);
         e.bytes = try st.a.alloc(u8, total);
         errdefer st.a.free(e.bytes);
@@ -147,14 +163,17 @@ pub const Store = struct {
         st.held += e.size();
     }
 
-    /// The entry's state into `slot` (cleared first up to `high`, its old rows) and its taps into `ring`.
+    /// The entry's state into `slot` (zeroing only the un-overwritten tail up to `high`) and its taps into `ring`.
     pub fn restore(_: *const Store, c: *const Config, e: *const Entry, slot: *const kv.Slot, high: u64, ring: []u16) void {
-        clear(c, slot, high);
-        var buf: [4 * 64]Run = undefined;
+        var ebuf: [4 * 64]Run = undefined;
+        var hbuf: [4 * 64]Run = undefined;
+        const ers = runs(c, slot, e.ids.len, &ebuf);
+        const hrs = runs(c, slot, high, &hbuf);
+        std.debug.assert(ers.len == hrs.len);
         var at: usize = 0;
-        for (runs(c, slot, e.ids.len, &buf)) |r| {
-            @memcpy(r.bytes(), e.bytes[at..][0..r.len]);
-            at += r.len;
+        for (ers, hrs) |er, hr| {
+            restoreRun((if (hr.len > er.len) hr else er).bytes(), e.bytes[at..][0..er.len]);
+            at += er.len;
         }
         @memcpy(ring, e.taps);
     }
@@ -169,3 +188,119 @@ pub const Store = struct {
         e.free(st.a);
     }
 };
+
+/// The full clear's restore of one run: zeroes up to the run's length at `high`, then the entry's bytes over it.
+fn clearThenCopy(base: []u8, high_len: usize, src: []const u8) void {
+    @memset(base[0..high_len], 0);
+    @memcpy(base[0..src.len], src);
+}
+
+test "snapshots restore: every run's bytes are clear-then-copy's for every entry and high length, the carry's too" {
+    var src: [48]u8 = undefined;
+    for (&src, 0..) |*b, i| b.* = @intCast(0x40 + i);
+    for ([_]usize{ 0, 5 }) |off| for (0..src.len + 1) |elen| for (0..src.len + 1) |hlen| {
+        var want: [64]u8 = @splat(0xA5);
+        var got: [64]u8 = @splat(0xA5);
+        clearThenCopy(want[off..], hlen, src[0..elen]);
+        restoreRun(got[off..][0..@max(elen, hlen)], src[0..elen]);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+    };
+    // the carry's run is its whole buffer at any length: resetCarry's zeroes and -inf scores are all overwritten
+    var carry_want: [4 * 8 * 4]u8 = undefined;
+    const reset = std.mem.bytesAsSlice(f32, &carry_want);
+    @memset(reset[0..16], 0);
+    @memset(reset[16..], -std.math.inf(f32));
+    var carry_got: [carry_want.len]u8 = @splat(0x5A);
+    const saved: [carry_want.len]u8 = @splat(0x37);
+    clearThenCopy(&carry_want, carry_want.len, &saved);
+    restoreRun(&carry_got, &saved);
+    try std.testing.expectEqualSlices(u8, &carry_want, &carry_got);
+}
+
+test "snapshots restore: a planted copy with no tail zeroes is caught" {
+    const src: [8]u8 = @splat(0x11);
+    var want: [16]u8 = @splat(0xA5);
+    var planted: [16]u8 = @splat(0xA5);
+    clearThenCopy(&want, 12, &src);
+    @memcpy(planted[0..src.len], &src);
+    try std.testing.expect(!std.mem.eql(u8, &want, &planted));
+}
+
+fn testEntry(a: std.mem.Allocator, ids: []const u32, bytes: usize, logits: usize, tick: u64) !*Entry {
+    const e = try a.create(Entry);
+    e.* = .{ .ids = try a.dupe(u32, ids), .bytes = try a.alloc(u8, bytes), .taps = try a.alloc(u16, 0), .logits = null, .tick = tick };
+    if (logits > 0) e.logits = try a.alloc(f32, logits);
+    return e;
+}
+
+/// The full compare's choice: the longest entry starting `ids`, shorter or as long with logits, first of a length.
+fn bestBefore(entries: []const *Entry, ids: []const u32, replay: bool) ?*Entry {
+    var out: ?*Entry = null;
+    for (entries) |e| {
+        if (e.replay != replay) continue;
+        if (e.ids.len > ids.len or !std.mem.eql(u32, e.ids, ids[0..e.ids.len])) continue;
+        if (e.ids.len == ids.len and e.logits == null) continue;
+        if (out == null or e.ids.len > out.?.ids.len) out = e;
+    }
+    return out;
+}
+
+test "snapshots best: the early-out match picks the same entry as the full compare for every prompt" {
+    const a = std.testing.allocator;
+    var st: Store = .{ .a = a, .cap = 1 << 30 };
+    defer st.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const r = prng.random();
+    var ids: [8]u32 = undefined;
+    for (0..96) |_| {
+        const n = r.uintLessThan(usize, ids.len + 1);
+        for (ids[0..n]) |*v| v.* = r.uintLessThan(u32, 3);
+        const e = try testEntry(a, ids[0..n], 4, if (r.boolean()) 2 else 0, 0);
+        e.replay = r.uintLessThan(u32, 4) == 0;
+        try st.entries.append(a, e);
+        st.held += e.size();
+    }
+    for (0..4096) |_| {
+        const n = r.uintLessThan(usize, ids.len + 1);
+        for (ids[0..n]) |*v| v.* = r.uintLessThan(u32, 3);
+        const replay = r.uintLessThan(u32, 4) == 0;
+        const want = bestBefore(st.entries.items, ids[0..n], replay);
+        try std.testing.expectEqual(want, st.best(ids[0..n], replay));
+    }
+}
+
+fn heldOf(st: *const Store) u64 {
+    var n: u64 = 0;
+    for (st.entries.items) |e| n += e.size();
+    return n;
+}
+
+test "snapshots save: logits for a kept prompt stay within the cap, evicting older entries, never the prompt's own" {
+    const a = std.testing.allocator;
+    var st: Store = .{ .a = a, .cap = 1000, .tick = 3 };
+    defer st.deinit();
+    for ([_]u32{ 1, 2, 3 }, 1..) |id, tick| {
+        const e = try testEntry(a, &.{id}, 296, 0, tick);
+        try st.entries.append(a, e);
+        st.held += e.size();
+    }
+    const logits: [50]f32 = @splat(0.5);
+    try st.save(undefined, undefined, &.{3}, &.{}, &logits, false);
+    try std.testing.expectEqual(@as(usize, 2), st.entries.items.len);
+    for (st.entries.items) |e| try std.testing.expect(e.ids[0] != 1);
+    try std.testing.expect(st.best(&.{3}, false).?.logits != null);
+    try std.testing.expectEqual(heldOf(&st), st.held);
+    try std.testing.expect(st.held <= st.cap);
+    // an entry that cannot hold its logits within the cap keeps none, and nothing is evicted for it
+    var big: Store = .{ .a = a, .cap = 1000, .tick = 2 };
+    defer big.deinit();
+    for ([_]u32{ 7, 8 }, [_]usize{ 96, 896 }, 1..) |id, bytes, tick| {
+        const e = try testEntry(a, &.{id}, bytes, 0, tick);
+        try big.entries.append(a, e);
+        big.held += e.size();
+    }
+    try big.save(undefined, undefined, &.{8}, &.{}, &logits, false);
+    try std.testing.expectEqual(@as(usize, 2), big.entries.items.len);
+    for (big.entries.items) |e| try std.testing.expect(e.logits == null);
+    try std.testing.expectEqual(heldOf(&big), big.held);
+}

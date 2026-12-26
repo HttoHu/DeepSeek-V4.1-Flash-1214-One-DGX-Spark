@@ -10,6 +10,7 @@ const fwd = @import("forward.zig");
 const emit = @import("dspark_emit.zig");
 const iface = @import("draft/iface.zig");
 const dspark = @import("draft/dspark.zig");
+const headk4 = @import("draft/headk4.zig");
 const dsd = @import("dspark_dev.zig");
 const rows_mod = @import("dspark_rows.zig");
 const ph = @import("phases.zig");
@@ -28,6 +29,8 @@ pub const GpuPass = struct {
     /// the most rows an ingest takes at once (its buffers are planned for it)
     ingest_rows: u32,
     markov: dspark.Markov,
+    /// TF_DSV41_HEAD_K4=1: opt-in calibrated 4-bit Markov head replacing the host bf16 w1/w2 copies.
+    head4: ?headk4.Head = null,
     w1: []u16,
     w2: []u16,
     conf: ?[]f32,
@@ -145,6 +148,7 @@ pub const GpuPass = struct {
             std.log.scoped(.dsv41).info("dspark: lazy host markov mirror ({d} MiB deferred until host fallback/check)", .{(2 * V * rank * 2) >> 20});
         }
         if (conf) |c| try fetch(r, "dspark.conf", std.mem.sliceAsBytes(c));
+        if (try headK4Enabled()) try x.enableHeadK4(V, rank);
         x.pass_calls = try emit.emitPass(x.arena.allocator(), cfg, f.widths, f.opts, n);
         x.head = x.pass_calls.len;
         for (x.pass_calls, 0..) |c, i| if (std.mem.eql(u8, c.name, "glue.ds_out")) {
@@ -199,6 +203,7 @@ pub const GpuPass = struct {
         }
         if (x.send) |*b| b.free();
         if (x.gathered) |*b| b.free();
+        if (x.head4) |h| h.deinit(gpa);
         if (x.w1.len > 0) gpa.free(x.w1);
         if (x.w2.len > 0) gpa.free(x.w2);
         if (x.conf) |c| gpa.free(c);
@@ -209,6 +214,32 @@ pub const GpuPass = struct {
         gpa.free(x.hid);
         x.arena.deinit();
         gpa.destroy(x);
+    }
+
+    /// TF_DSV41_HEAD_K4 (default off): quantize host Markov tables to 4-bit HeadK4 at GpuPass startup.
+    pub fn headK4Enabled() !bool {
+        return @import("sys").environment.read(bool, "TF_DSV41_HEAD_K4", false);
+    }
+
+    /// Quantize fetched BF16 Markov tables into 4-bit HeadK4 in place and free the BF16 host copies.
+    pub fn enableHeadK4(x: *GpuPass, vocab: usize, rank: u32) !void {
+        if (x.head4 != null) return;
+        const bf16_bytes = (x.w1.len + x.w2.len) * @sizeOf(u16);
+        const h = (try headk4.build(x.gpa, .{ .on = true }, x.w1, x.w2, vocab, rank, x.conf, null)).?;
+        x.gpa.free(x.w1);
+        x.gpa.free(x.w2);
+        x.w1 = &.{};
+        x.w2 = &.{};
+        x.head4 = h;
+        x.markov = .{ .w1 = &.{}, .w2 = &.{}, .rank = rank, .conf = x.conf, .head4 = &x.head4.? };
+        if (!quiet) std.log.scoped(.dsv41).info(
+            "dspark headk4: TF_DSV41_HEAD_K4=1 quantized Markov head {d:.1} MiB -> {d:.1} MiB ({d:.1} MiB reclaimed)",
+            .{
+                @as(f64, @floatFromInt(bf16_bytes)) / (1 << 20),
+                @as(f64, @floatFromInt(h.bytes())) / (1 << 20),
+                @as(f64, @floatFromInt(bf16_bytes -| h.bytes())) / (1 << 20),
+            },
+        );
     }
 
     fn fetch(r: *run.Runner, name: []const u8, out: []u8) !void {

@@ -18,9 +18,8 @@ pub const mhc_pf = shapes.mhc_pf;
 pub const rg = shapes.rg;
 pub const pfd = shapes.pfd;
 
-// -- Loaded functions and launches ------------------------------------------------------------------------------
-
 pub const Functions = struct {
+    non_bos_guard: ?@import("kernels_non_bos_guard.zig").Set = null,
     attn: [8]cuda.Function,
     attn_split: [3][8]cuda.Function, // [P 1, P 2, P 4][instance]
     /// the partial-tile twins (heads not a multiple of 16); null in a fatbin built before them
@@ -93,11 +92,13 @@ pub const Functions = struct {
     vs_choose: ?cuda.Function = null,
     /// glue.cu's short-context exact visible-prefix selection (0050: TF_DSV41_SHORT_IDX_SKIP); optional
     iota_vis: ?cuda.Function = null,
+    engram_fuse_dec: ?cuda.Function = null,
     pfglue: [pfglue.syms.len]cuda.Function, // pfglue.syms order
 
     /// `pf`: the four pfdense modules (K2 8, 10, 12, 16).
     pub fn resolve(m_attn: cuda.Module, m_topk: cuda.Module, m_mhc: cuda.Module, m_mhc_pf: cuda.Module, m_rg: cuda.Module, pf: [4]cuda.Module, m_gate: cuda.Module, m_pace: cuda.Module, m_l2pf: cuda.Module, m_keys: cuda.Module, m_pw: cuda.Module, m_kv: cuda.Module, m_glue: cuda.Module, m_pfglue: cuda.Module, m_topk_b: cuda.Module, optin: u32) !Functions {
         var f: Functions = undefined;
+        f.non_bos_guard = null;
         inline for (0..8) |i| f.attn[i] = try m_attn.function(attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0));
         inline for (f.attn, 0..) |fun, i| {
             if (!try fitShared(fun, attn.symbol(if (i >= 4) 4 else 2, (i & 2) != 0, (i & 1) != 0), attn.SMEM, optin)) return error.SharedMemoryTooSmall;
@@ -197,6 +198,7 @@ pub const Functions = struct {
         f.ds_stage_rows = m_glue.function(glue.ds_stage_rows_sym) catch null;
         f.iota_vis = m_glue.function("dsv41_iota_vis") catch null;
         f.vs_choose = m_glue.function(glue.vs_choose_sym) catch null;
+        f.engram_fuse_dec = m_glue.function("dsv41_engram_fuse_dec") catch null;
         inline for (pfglue.syms, 0..) |name, i| f.pfglue[i] = try m_pfglue.function(name);
         return f;
     }

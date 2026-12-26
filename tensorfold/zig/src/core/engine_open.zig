@@ -49,13 +49,19 @@ pub const Open = struct {
     rope_yarn: ?f64 = null, // --rope-yarn: YaRN over the checkpoint's trained window; families without it refuse
     /// --record: each stream's committed rows and tapped features written under this folder, for drafter training.
     record: ?[]const u8 = null,
+    /// --record-lens: Jacobian lens safetensors file selecting the tapped layers for --record.
+    record_lens: ?[]const u8 = null,
     /// --glp: the control vector the engine applies to the residual stream (null: none).
     glp: ?glp.Glp = null,
     speed_up: ?[]const u8 = null,
     prompt_cache_gib: ?f64 = null,
     prompt_cache_over_cap: bool = false,
+    cache_salt_per_key: bool = false, // --cache-salt-per-key requires a store that keys by salt
+    confidential: bool = false, // --confidential: an engine with its own default world serves one rank instead
     confidential_keep_seconds: u32 = 0, // --confidential-keep-seconds: the most a request's keep_seconds may ask
     ssd_experts_gib: ?f64 = null,
+    /// --moe-top-k: served routed experts a token (Eq.4; null: the checkpoint's num_experts_per_tok).
+    moe_top_k: ?i64 = null,
     ple_on_ssd: bool = false,
     fsr_trace: ?[]const u8 = null,
     remote_prefill: @import("lane_remote.zig").Flags = .{}, // --prefill-from and --mcdma-link (#1594 step 2b)
@@ -74,6 +80,7 @@ pub const Open = struct {
     learn_max_age_s: u64 = 0,
     /// --spill-gib: states evicted from RAM go to the store `learn_conversations` opens (off: written behind).
     spill: prompt_cache.rows.Spill = .off,
+    automatic_spill: bool = false, // #3619 selected the disk tier during serve startup
     /// --slide: Sliding Weights learns into the served weights, live (off: learn requests are refused).
     slide: bool = false,
     slide_forget: bool = false,
@@ -94,6 +101,8 @@ pub const Open = struct {
     mtp_confidence: ?f64 = null,
     /// --decode-share: the reply's share of a fill step's wall time beside live decoders; null: the engine's default.
     decode_share: ?f64 = null,
+    /// --decode-gap in milliseconds: a long prompt's chunks yield to decoders within it (0: off).
+    decode_gap_ms: u32 = 0,
     /// Kept prompt entries (--checkpoint-slots); null: the engine's plan.
     keep: ?i64 = null,
     /// Tensor parallelism: `rank` of `tp` (named on the command line when `given` says so); rank 0 listens on `master`.
@@ -119,7 +128,7 @@ pub const Open = struct {
     myelin: bool = false,
     myelin_cache_dir: ?[]const u8 = null,
     myelin_no_cache: bool = false,
-    /// --myelin-day0: Day-0 serves a model type no Metal engine claims, if its config and tensors pass day0_admit.zig.
+    /// --myelin-day0: force Day-0 Universal Block Graph engine even when a handwritten family claims model_type.
     myelin_day0: bool = false,
     /// --loop-cd-omega: the overlay's LoopCD-Hidden weight after its last pass (null: the sidecar's loop_cd_omega).
     loop_cd_omega: ?f32 = null,

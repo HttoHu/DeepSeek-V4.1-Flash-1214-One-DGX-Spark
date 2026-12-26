@@ -34,6 +34,15 @@ fn spelled(comptime block: [2][]const u8, comptime sep: []const u8) Spelling {
 /// Existing tool_calls and spaced calls, followed by the structural grammar's function_calls envelope.
 pub const spellings = [_]Spelling{ spelled(reply_text.calls[2], ""), spelled(reply_text.calls[4], " "), grammarSpelling() };
 
+const rewritten_head = spellings[0].open ++ "\n" ++ spellings[0].invoke_open;
+
+/// Whether a block the server rewrote opens `text`: closed, and without the newline DeepSeek writes after a name.
+pub fn rewritten(text: []const u8) bool {
+    if (!std.mem.startsWith(u8, text, rewritten_head)) return false;
+    const q = std.mem.indexOfScalarPos(u8, text, rewritten_head.len, '"') orelse return false;
+    return std.mem.startsWith(u8, text[q..], "\"><") and std.mem.indexOfPos(u8, text, q, spellings[0].close) != null;
+}
+
 /// xgrammar deepseek_v4_1_xml writes spaced parameter tags inside the canonical unspaced invokes.
 fn grammarSpelling() Spelling {
     var sp = spelled(reply_text.calls[5], "");
@@ -86,6 +95,42 @@ fn allSpace(s: []const u8) bool {
     return reply_text.pyStrip(s).len == 0;
 }
 
+pub const Aborted = union(enum) { no, wait, skip: usize };
+
+/// Returns the byte after an aborted orphan parameter opener (no ``="``), ``.wait`` if incomplete, or ``.no``.
+pub fn abortedParamEnd(text: []const u8, i: usize, sp: *const Spelling) Aborted {
+    if (sp.param_open.len < 3) return .no;
+    const prefix = sp.param_open[0 .. sp.param_open.len - 2]; // strips trailing ``="``
+    const rest = text[i..];
+    if (!std.mem.startsWith(u8, rest, prefix)) return .no;
+    if (std.mem.startsWith(u8, rest, sp.param_open)) return .no; // valid opener handled normally
+    const after = prefix.len;
+    if (after >= rest.len) return .wait;
+    if (rest[after] == '=' or rest[after] == '"') return .no; // malformed key/flag stays rejected
+    const lim = @min(rest.len, after + 64);
+    for (rest[after..lim], after..) |c, off| {
+        if (c == '>') return .{ .skip = i + off + 1 };
+        if (c == '=' or c == '"' or c == '\n' or c == '\r') return .no;
+    }
+    return if (rest.len < after + 64) .wait else .no;
+}
+
+fn onlySpaceOrAbortedParams(s: []const u8, sp: *const Spelling) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const sp_n = reply_text.spaceAt(s, i);
+        if (sp_n > 0) {
+            i += sp_n;
+            continue;
+        }
+        switch (abortedParamEnd(s, i, sp)) {
+            .skip => |next| i = next,
+            else => return false,
+        }
+    }
+    return true;
+}
+
 /// Every invoke of a block's inside in spelling ``sp``, or Invalid when anything in it is not a well-formed invoke.
 pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call {
     var out: std.ArrayList(Call) = .empty;
@@ -129,7 +174,9 @@ pub fn calls(a: Allocator, block: []const u8, sp: *const Spelling) Error![]Call 
             }
         }
         try residue.appendSlice(a, body[kept..]);
-        if (!allSpace(residue.items)) return error.Invalid;
+        if (!allSpace(residue.items)) {
+            if (arguments.count() == 0 or !onlySpaceOrAbortedParams(residue.items, sp)) return error.Invalid;
+        }
         try out.append(a, .{ .name = reply_text.pyStrip(block[name_start..q]), .arguments = .{ .object = arguments } });
     }
     if (out.items.len == 0 or !allSpace(block[at..])) return error.Invalid;

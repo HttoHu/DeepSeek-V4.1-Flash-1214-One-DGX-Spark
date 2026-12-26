@@ -33,7 +33,7 @@ pub const Index = struct {
 
 /// One DSA layer on a rank of `heads` heads: proj, norms, q_b, kv_b per head as wk/wv, o, indexer; shapes from config.
 pub const Layer = struct {
-    proj: projection.Proj, // [q_a | kv_a], q_b and o as the checkpoint stores them: bf16, block FP8 or the MTP's MXFP8
+    proj: projection.Proj, // [q_a | kv_a], q_b and o as the checkpoint stores them: bf16, block FP8 or MXFP8
     proj_columns: ?shard.Span = null,
     q_norm: u64,
     kv_norm: u64,
@@ -149,6 +149,11 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, x:
 /// Whether a sequence at `host_pos` has rows past the dense limit among its next `rows` (the sparse pass).
 pub fn sparseRows(l: Layer, host_pos: usize, rows: usize) bool {
     return host_pos + rows - 1 >= l.dense_limit;
+}
+
+/// Rows of a call at host_pos that attend densely (the dense kernel's row count): those before dense_limit.
+pub fn denseRows(l: Layer, host_pos: usize, rows: usize) usize {
+    return if (host_pos < l.dense_limit) @min(rows, l.dense_limit - host_pos) else 0;
 }
 
 /// The default-off shared-window preparation, source-compatible with the old set-only call.
@@ -271,7 +276,7 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
     const t, const tk = try tables(l, c);
     const scale = l.scale();
     if (host_pos < l.dense_limit) {
-        const dense_rows = @min(rows, l.dense_limit - host_pos);
+        const dense_rows = denseRows(l, host_pos, rows);
         const stamp = prof.span(k.prof, stream, .mla);
         var dc = c;
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: the visible ones, in order, into the slots
@@ -424,7 +429,8 @@ pub fn columnsFor(exchange: anytype, rank: usize, world: usize) ?Columns {
 /// One segment's cache writes from row `r0` after `prepare` ran across a shared batch.
 pub fn writeKeysAt(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, r0: usize, rows: usize, pos: u64) !void {
     var v = s;
-    v.lat += r0 * l.lw * 2;
+    v.dp += r0 * (l.q_lora + l.row()) * 2; // a roped row's key columns are read here
+    v.lat += r0 * l.row() * 2;
     v.ikr += r0 * (l.index.d + l.index.heads) * 2;
     v.igr += r0 * l.index.d * 4;
     try writeKeys(k, stream, l, c, v, rows, pos);

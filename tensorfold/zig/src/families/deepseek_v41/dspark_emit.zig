@@ -294,15 +294,16 @@ const Ds = struct {
         const o_xh: ?Arg = if (woa_all_exl3) try e.buf("L.o.xh", .{}, .f16, &.{n * H * hd}) else null;
         // `r1`: split kernel + fused ATTN_ROPE on q (+ optional fused merge_cols -> wo_a.xh)
         if (e.o.r1) {
+            const split = if (e.o.batch_invariant) @import("batch_invariance.zig").attnSplit(n, true) else E.draftAttnSplit(n);
             if (o_xh) |xh| {
                 const suh_list = try e.a.alloc(Arg, g);
                 for (0..g) |i| {
                     const wn = try e.fmt("L{d}.attn.wo_a.{d}", .{ L, i });
                     suh_list[i] = try e.weight("{s}.suh", .{wn}, .f16, &.{gk});
                 }
-                try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 }, xh, .{ .list = suh_list }, .{ .i = @divExact(H, @as(i64, @intCast(g))) } });
+                try d.appendArgs(&.{ .{ .i = split }, .{ .i = 1 }, xh, .{ .list = suh_list }, .{ .i = @divExact(H, @as(i64, @intCast(g))) } });
             } else {
-                try d.appendArgs(&.{ .{ .i = E.draftAttnSplit(n) }, .{ .i = 1 } });
+                try d.appendArgs(&.{ .{ .i = split }, .{ .i = 1 } });
             }
         } else if (e.o.r1_sig) try d.appendArgs(&.{ .{ .i = 0 }, .{ .i = 0 } });
         if (e.o.format != .release_fp8 and !e.w.plain(wob_w)) {

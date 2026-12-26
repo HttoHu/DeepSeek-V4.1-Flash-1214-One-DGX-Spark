@@ -16,6 +16,7 @@ pub const Facts = struct {
     prior: []const f64 = &.{}, // acceptance by depth until a stream has its own
     plain_guard: bool = true, // plain rounds compete with drafted depths (the rule may choose no drafts)
     batched: bool = false, // hold() runs a shared round's streams as one batch
+    zero_streams: bool = false, // absorb() takes a shared round's depth-0 heads in one call (Model.zero_streams)
     one_stream: bool = false, // one stream at a time: the wrapper refuses a second live stream at admission
     shared_heads: bool = true, // false: only a round of one live stream asks for drafts (shared rounds verify copies)
     stream_bytes: usize = 0, // device bytes each opened stream holds (its caches), for memory admission
@@ -62,6 +63,7 @@ pub const Drafter = struct {
     proposal_head: ?*const @import("proposal_head.zig").Service = null,
     lazy: bool = false, // it owes rows (Facts.lazy_rows): the wrapper hands out the first token before a draft
     fresh_only: bool = false, // its state does not survive a prompt-cache restore: a restored stream holds nothing
+    marks_after_absorb: bool = false, // its prompt-cache part saves absorbed rows: a step's marks wait for its absorb
     ptr: *anyopaque,
     vtable: *const VTable,
 

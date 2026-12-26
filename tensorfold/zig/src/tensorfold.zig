@@ -1,26 +1,49 @@
 //! The native engine: model loading, families and the lane core, over our Metal runtime.
 const std = @import("std");
+pub const graph_tp = @import("core/graph_tp/root.zig");
+pub const gumbel_verify = @import("core/gumbel_verify/root.zig");
+
+pub const zero_trust = @import("core/zero_trust/root.zig");
 
 pub const startup_receipt = @import("profile").startup_receipt;
 pub const bf16_round = @import("bf16_round");
 pub const tokenizer = struct {
     pub const eos = @import("checkpoint_eos");
 };
+pub const unserved = @import("core/unserved.zig");
 pub const benchmark_group = @import("core/benchmark_group.zig");
+pub const mode_sampling = @import("core/mode_sampling/root.zig");
+pub const ue8m0_codec = @import("core/ue8m0_codec/root.zig");
 pub const chunked_write = @import("core/chunked_write.zig");
 pub const safetensors = @import("core/safetensors.zig");
+pub const joint_schema = @import("core/joint_schema/joint_schema.zig");
 /// torch.save archives and WAV files: Drama 3's codec and clips, through its `core` shim.
 pub const torch_pth = @import("core/torch_pth.zig");
 pub const wav = @import("core/wav.zig");
 pub const y4m = @import("core/y4m.zig");
 pub const gguf = @import("core/gguf.zig");
+pub const gguf_forward = @import("core/gguf_forward.zig");
+pub const agent_hibernate = @import("core/agent_hibernate/root.zig");
 pub const fitq = @import("core/fitq.zig");
+pub const utq = @import("core/utq/utq.zig");
 pub const Checkpoint = checkpoint_host.Checkpoint;
 pub const checkpoint_host = @import("core/checkpoint.zig");
 pub const checkpoint_file_cache = @import("core/checkpoint_file_cache.zig");
 pub const digest_cache = @import("core/digest_cache.zig");
 pub const disk_checkpoint_identity = @import("core/disk_checkpoint_identity.zig");
 pub const checkpoint_identity = @import("core/checkpoint_identity.zig");
+/// Pinned artifact tuples and drafter release manifests for the CLI's atomic publication, as core's root exports them.
+pub const artifact_resolution = @import("core/artifact_resolution.zig");
+pub const drafter_release = @import("core/drafter_release.zig");
+/// The non-loading fit contract `tensorfold fit` and `serve --auto-fit` share, as core's root exports it.
+pub const low_memory_plan = @import("core/low_memory_plan.zig");
+pub const fit_request = @import("core/fit_request.zig");
+pub const parallel = @import("core/parallel.zig");
+pub const fit_domains = @import("core/fit_domains.zig");
+pub const fit_receipt = @import("core/fit_receipt.zig");
+pub const fit_contract = @import("core/fit_contract.zig");
+pub const fit_checkpoint = @import("core/fit_checkpoint.zig");
+pub const tier_residency = @import("core/tier_residency/root.zig");
 pub const checkpoint_metal = checkpoint;
 pub const qwen27 = @import("families/qwen27/qwen27.zig");
 pub const fabric = @import("fabric"); // #1594 step 2b: the hand-off for native families
@@ -38,12 +61,14 @@ pub const idol = @import("families/idol/idol.zig");
 pub const uocr = @import("families/uocr/uocr.zig");
 pub const checkpoint = @import("core/checkpoint_metal.zig");
 pub const dflash_checkpoint = @import("core/dflash_checkpoint.zig");
+pub const draft_metadata = @import("core/draft_metadata.zig");
 pub const dflash_affine = @import("core/dflash_affine.zig");
 pub const dflash_projection = @import("core/dflash_projection.zig");
 pub const dflash_metrics = @import("metal").pass_metrics;
 pub const shard_edit = @import("core/shard_edit.zig");
 pub const lora_merge = @import("core/lora_merge_dir.zig");
 pub const tune_profile = @import("core/tune_profile.zig");
+pub const tune_select = @import("core/tune_select.zig");
 pub const tune_runner = @import("core/tune_runner.zig");
 pub const npy = @import("core/npy.zig");
 pub const picture = @import("core/picture/picture.zig");
@@ -52,6 +77,7 @@ pub const diffusion = @import("core/diffusion/root.zig");
 pub const audio = @import("core/audio.zig");
 pub const mel = @import("core/mel.zig");
 pub const ids_json = @import("core/ids_json.zig");
+pub const json_typed = @import("core/json_typed.zig");
 pub const resource_limits = @import("resource_limits");
 pub const lanes = @import("lanes");
 pub const explain = @import("core/explain.zig");
@@ -70,6 +96,7 @@ pub const prompt_tail = @import("core/prompt_tail.zig");
 /// A lane host's stall sentinel (--stall-seconds): the server reaches it as core.stall_timeout here too.
 pub const stall_timeout = @import("core/stall_timeout.zig");
 pub const row_projection = @import("core/row_projection.zig");
+pub const gguf_row_projection = @import("core/gguf_row_projection.zig");
 pub const frags = @import("core/frags.zig");
 pub const rope_yarn = @import("core/rope_yarn.zig");
 pub const affine_mm = @import("core/affine_mm.zig");
@@ -79,9 +106,22 @@ pub const quant = @import("core/quant/quant.zig");
 pub const exl3_format = @import("core/exl3_format.zig");
 pub const exl3_ngram = @import("core/exl3_ngram.zig");
 pub const exl3_load = @import("core/exl3_load.zig");
+pub const exl3_fast_dispatch = @import("core/exl3_fast_dispatch.zig");
 pub const exl3_projection = @import("core/exl3_projection.zig");
+pub const exl3_projection_wave = @import("core/exl3_projection_wave.zig");
 pub const exl3_fast = @import("core/exl3_fast.zig");
+pub const exl3_fast_decode = @import("core/exl3_fast_decode.zig");
 pub const exl3_nax = @import("core/exl3_nax.zig");
+pub const exl3_nax_int8 = @import("core/exl3_nax_int8.zig");
+pub const exl3_dequant = @import("core/exl3_dequant.zig");
+pub const exl3_ozaki = @import("core/exl3_ozaki.zig");
+pub const exl3_ozaki_small = @import("core/exl3_ozaki_small.zig");
+pub const exl3_ozaki_moe = @import("core/exl3_ozaki_moe.zig");
+pub const exl3_ozaki_moe_small = @import("core/exl3_ozaki_moe_small.zig");
+pub const exl3_tensorops = @import("core/exl3_tensorops.zig");
+pub const exl3_tensorops_moe = @import("core/exl3_tensorops_moe.zig");
+pub const metal_mv = @import("core/metal_mv.zig");
+pub const metal_mv_mma = @import("core/metal_mv_mma.zig");
 pub const exl3_quant = @import("exl3_quant");
 pub const exl3_projection_row_ref = exl3_projection.row_ref;
 pub const exl3_projection_decode = exl3_projection.decoder;
@@ -198,10 +238,12 @@ test {
     _ = @import("families/inkling2/metal/small_dspark_state.zig");
     _ = @import("families/inkling2/metal/small_dspark.zig");
     _ = @import("native/inkling2_small.zig");
+    _ = @import("native/inkling2_exl3_test.zig");
 }
 
 pub const lane_projection = @import("core/lane_projection.zig");
-pub const myelin = @import("core/myelin/root.zig");
+pub const lane_compile = @import("core/lane_compile.zig");
+pub const stream_tool = @import("core/stream_tool/root.zig");
 
 pub const recurrent_forks = @import("core/recurrent_forks.zig");
 
@@ -209,8 +251,15 @@ pub const shared_kv = @import("core/shared_kv.zig");
 
 pub const kv_pool = @import("core/kv_pool.zig");
 pub const kv_prompts = @import("core/kv_prompts.zig");
+pub const loopback = @import("core/loopback.zig");
 
 pub const rope_freq = @import("rope_freq");
+/// GEGLU through the exact erf GELU in fp32 steps, and the hidden_act map families admit it by.
+pub const geglu_erf = @import("core/geglu_erf.zig");
+
+/// Entropy-coded MXFP4 and FP8 weights: the host coder, and the Metal kernels that decode them in registers.
+pub const entropy_weight = @import("core/entropy_weight.zig");
+pub const entropy_weight_metal = @import("core/entropy_weight_metal.zig");
 
 pub const shared_attention = @import("core/shared_attention.zig");
 /// Runtime-shaped Metal blocks (core/metal_blocks.zig): block products, the sigmoid MoE layer, row glue, NVFP4.
@@ -268,3 +317,4 @@ pub const workspace_manifest = @import("core/workspace_manifest.zig");
 
 pub const tfq6_format = @import("tfq3_format").tfq6;
 pub const tfq6_moe_layout = @import("tfq3_format").tfq6_moe_layout;
+pub const solospec = @import("core/solospec/root.zig");

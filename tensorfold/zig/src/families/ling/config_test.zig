@@ -191,13 +191,98 @@ test "hf_quant_config.json's NVFP4 block when config.json has none; groups other
     try t.expectEqual(config.Quant.bf16, (try config.parseWith(t.allocator, json, null, &why)).quant);
 }
 
-test "EXL3 is refused naming #832; a glob matches whole names only" {
-    try refused("\"quant_method\": \"fp8\"", "\"quant_method\": \"exl3\"", error.Exl3, "#832");
+test "an EXL3 pack parses with its declared codebook, an unknown one is refused; a glob matches whole names only" {
+    {
+        const json = try edit("\"quant_method\": \"fp8\"", "\"quant_method\": \"exl3\"");
+        defer t.allocator.free(json);
+        var why: config.Why = .{};
+        const c = try config.parse(t.allocator, json, &why);
+        try t.expectEqual(config.Quant.exl3, c.quant);
+        try t.expectEqual(@as(?config.Codebook, null), c.codebook); // no default: the markers decide
+        try t.expectEqual(@as(u32, 0), c.plain_n);
+    }
+    {
+        const json = try edit("\"quant_method\": \"fp8\"", "\"quant_method\": \"exl3\", \"codebook\": \"3inst\"");
+        defer t.allocator.free(json);
+        var why: config.Why = .{};
+        try t.expectEqual(@as(?config.Codebook, .inst3), (try config.parse(t.allocator, json, &why)).codebook);
+    }
+    try refused("\"quant_method\": \"fp8\"", "\"quant_method\": \"exl3\", \"codebook\": \"e8p\"", error.Exl3, "codebook e8p");
     try t.expect(config.glob("*.mlp.gate", "model.layers.4.mlp.gate"));
     try t.expect(!config.glob("*.mlp.gate", "model.layers.4.mlp.gate_proj"));
     try t.expect(config.glob("model.layers.*.attention*", "model.layers.12.attention.q_proj"));
     try t.expect(!config.glob("model.layers.1*", "model.layers.0.mlp"));
     try t.expect(config.glob("a*b*c", "a.b.x.c") and !config.glob("a*b*c", "a.c"));
+}
+
+test "bailing_moe_v3_vl unwraps text_config, inherits quantization_config, and defaults num_shared_experts to 1" {
+    const vl_json =
+        \\{
+        \\  "model_type": "bailing_moe_v3_vl",
+        \\  "architectures": ["BailingMoeV3VLForConditionalGeneration"],
+        \\  "tie_word_embeddings": false,
+        \\  "text_config": {
+        \\    "model_type": "bailing_hybrid",
+        \\    "num_hidden_layers": 72,
+        \\    "hidden_size": 4096,
+        \\    "intermediate_size": 10240,
+        \\    "eos_token_id": 156895,
+        \\    "first_k_dense_replace": 4,
+        \\    "moe_intermediate_size": 1280,
+        \\    "moe_shared_expert_intermediate_size": 1280,
+        \\    "num_experts_per_tok": 8,
+        \\    "num_attention_heads": 64,
+        \\    "num_key_value_heads": 64,
+        \\    "q_lora_rank": 1536,
+        \\    "kv_lora_rank": 512,
+        \\    "qk_nope_head_dim": 128,
+        \\    "qk_rope_head_dim": 64,
+        \\    "v_head_dim": 128,
+        \\    "num_experts": 512,
+        \\    "rope_theta": 6000000,
+        \\    "rms_norm_eps": 1e-6,
+        \\    "head_dim": 128,
+        \\    "vocab_size": 157184,
+        \\    "moe_router_enable_expert_bias": true,
+        \\    "routed_scaling_factor": 2.5,
+        \\    "n_group": 8,
+        \\    "topk_group": 4,
+        \\    "score_function": "sigmoid",
+        \\    "layer_group_size": 8,
+        \\    "short_conv_kernel_size": 4,
+        \\    "gated_attention_proj_granularity_type": "head_wise",
+        \\    "no_kda_lora": true,
+        \\    "use_kda_lora": false,
+        \\    "kda_safe_gate": true,
+        \\    "kda_lower_bound": -5,
+        \\    "norm_topk_prob": true
+        \\  },
+        \\  "quantization_config": {
+        \\    "quant_method": "exl3",
+        \\    "codebook": "mcg"
+        \\  }
+        \\}
+    ;
+    var why: config.Why = .{};
+    const c = try config.parse(t.allocator, vl_json, &why);
+    try t.expectEqual(@as(u32, 72), c.layers);
+    try t.expectEqual(@as(u32, 4096), c.hidden);
+    try t.expectEqual(@as(u32, 1280), c.shared_inter);
+    try t.expectEqual(@as(u32, 512), c.experts);
+    try t.expectEqual(config.Quant.exl3, c.quant);
+    try t.expectEqual(@as(?config.Codebook, .mcg), c.codebook);
+    try t.expectEqual(@as(u32, 0), c.plain_n);
+    try t.expect(!c.tie);
+
+    const tied = try std.mem.replaceOwned(u8, t.allocator, vl_json, "\"tie_word_embeddings\": false", "\"tie_word_embeddings\": true");
+    defer t.allocator.free(tied);
+    try t.expectError(error.TiedHead, config.parse(t.allocator, tied, &why));
+
+    const bad_type = try std.mem.replaceOwned(u8, t.allocator, vl_json, "\"model_type\": \"bailing_hybrid\"", "\"model_type\": \"other\"");
+    defer t.allocator.free(bad_type);
+    try t.expectError(error.NotLing, config.parse(t.allocator, bad_type, &why));
+
+    try t.expectError(error.NotLing, config.parse(t.allocator, "{\"model_type\":\"bailing_moe_v3_vl\",\"architectures\":[\"BailingMoeV3VLForConditionalGeneration\"]}", &why));
 }
 
 const synth = @import("synth.zig");
@@ -217,10 +302,6 @@ const Case = struct { key: []const u8, value: []const u8, err: anyerror, says: [
 
 test "geometry the kernels do not take is refused at load, one value at a time on the tiny config, with the reason" {
     const cases = [_]Case{
-        .{ .key = "head_dim", .value = "64", .err = error.KdaGeometry, .says = "head_dim 64" },
-        .{ .key = "head_dim", .value = "256", .err = error.KdaGeometry, .says = "128-wide heads" },
-        .{ .key = "short_conv_kernel_size", .value = "3", .err = error.KdaGeometry, .says = "short_conv_kernel_size 3" },
-        .{ .key = "short_conv_kernel_size", .value = "5", .err = error.KdaGeometry, .says = "4 taps" },
         .{ .key = "num_attention_heads", .value = "0", .err = error.KdaGeometry, .says = "0 attention heads" },
         .{ .key = "num_attention_heads", .value = "0", .err = error.KdaGeometry, .says = "0 attention heads, 0", .also = .{ "num_key_value_heads", "0" } },
         .{ .key = "num_key_value_heads", .value = "2", .err = error.KdaGeometry, .says = "2 key/value heads" },
@@ -307,7 +388,7 @@ test "routing groups: groups of one and a single pick refused (HF's rule differs
     }
 }
 
-test "fixtures/config.json is inclusionAI/Ling-3.1-flash's at a6943f4b, byte for byte (oracle/ling_hf.py pins the same)" {
+test "fixtures/config.json is inclusionAI/Ling-3.1-flash's at a6943f4b, byte for byte" {
     var h: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(real, &h, .{});
     try t.expectEqualStrings("6f3773e52a12509e772e698aacacaa156d2402ebb8250812a1da52a03d92f084", &std.fmt.bytesToHex(h, .lower));

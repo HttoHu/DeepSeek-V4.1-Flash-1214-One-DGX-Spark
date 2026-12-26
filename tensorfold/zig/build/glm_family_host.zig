@@ -2,6 +2,50 @@
 const std = @import("std");
 
 pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mods: anytype, step: *std.Build.Step) void {
+    const pruned = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM pruned:"} }));
+    b.step("test-glm-pruned-host", "Pruned expert admission, router geometry and stored tensor bounds without devices").dependOn(&pruned.step);
+    step.dependOn(&pruned.step);
+    const loop = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM-5.4 config:"} }));
+    b.step("test-glm-loop-config-host", "GLM-5.4's released config, its layer runs and every refusal by field, without devices").dependOn(&loop.step);
+    step.dependOn(&loop.step);
+    const loop_cuda = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM-5.4 CUDA loop"} }));
+    b.step("test-glm-loop-cuda-plan-host", "GLM-5.4 CUDA loop plan, MLA launch shapes and lane model, planted routing faults").dependOn(&loop_cuda.step);
+    step.dependOn(&loop_cuda.step);
+    @import("glm_loop_cuda_host.zig").step(b, glm, step);
+    const pack_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/glm/pack_quantized.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "core", .module = mods.core },
+            .{ .name = "glm_dsa_config", .module = glm.import_table.get("glm_dsa_config").? },
+        },
+    });
+    const packed_run = b.addRunArtifact(b.addTest(.{
+        .root_module = pack_module,
+        .filters = &.{"GLM pack-quantized:"},
+    }));
+    b.step("test-glm-pack-quantized-host", "GLM INT4 g32 checkpoint admission and exact BF16 host oracle")
+        .dependOn(&packed_run.step);
+    step.dependOn(&packed_run.step);
+    const scratch = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/cuda/tfq6_scratch_test.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{.{ .name = "cuda", .module = cuda }},
+    }), .filters = &.{ "CUDA TFQ v6: scratch", "CUDA TFQ v6: failed scratch" } }));
+    b.step("test-tfq6-scratch-host", "TFQ scratch growth completion and rollback with arena-owned CUDA buffers").dependOn(&scratch.step);
+    step.dependOn(&scratch.step);
+    const images = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/glm/slot_images_test.zig"),
+        .target = b.graph.host,
+        .optimize = .debug,
+        .imports = &.{.{ .name = "lanes", .module = mods.lanes }},
+    }), .filters = &.{"GLM image preflight:"} }));
+    b.step("test-glm-image-preflight-host", "GLM image preflight before command-buffer creation").dependOn(&images.step);
+    step.dependOn(&images.step);
     const mtp_shared = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "shared head costs:", "GLM sampler rule:", "GLM sampler PROB" } }));
     b.step("test-glm-mtp-shared-host", "Shared MTP dispatch, retry guards and exact sampler rules without a GPU").dependOn(&mtp_shared.step);
     const sampler_prob = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM sampler PROB output"} }));
@@ -104,6 +148,9 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     b.step("test-glm-tp3-host", "Uneven KDA head shares through actual projection and load planning, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM TP3:"} })).step);
     b.step("test-glm-exl3-host", "GLM EXL3 admission, mixed-width expert loading and scratch sizing, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM EXL3:"} })).step);
     b.step("test-glm-cuda-tfq3-host", "GLM CUDA TFQ3 detection, BF16/FP8 non-MoE fallback, and DraftHead checks without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"CUDA TFQ3:"} })).step);
+    const tfq3_prompt = b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"CUDA TFQ3: prompt"} }));
+    b.step("test-glm-tfq3-prefill-host", "TFQ3 prompt launch geometry, chunk offsets and CUDA error handling").dependOn(&tfq3_prompt.step);
+    step.dependOn(&tfq3_prompt.step);
     // TF_GLM_INDEX_CUDA: the launch rules, and (its own slower step) glm_index_*.cuh as host C++ against plain models
     const index_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM index:"} }));
     b.step("test-glm-index-host", "GLM's prompt indexer launch rules without devices").dependOn(&index_run.step);
@@ -130,7 +177,11 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     regions_step.dependOn(&startup_run.step);
     step.dependOn(&kv8_run.step);
     const graphs_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM graphs:"} }));
-    b.step("test-glm-graphs-host", "TF_GLM_GRAPHS keys: what replays, what moves a graph in place, what takes another").dependOn(&graphs_run.step);
+    const graphs_step = b.step("test-glm-graphs-host", "TF_GLM_GRAPHS keys: what replays, what moves a graph in place, what takes another");
+    graphs_step.dependOn(&graphs_run.step);
+    // the keys again in ReleaseSafe, on this step alone (the package's other host tests stay Debug)
+    const glm_safe = @import("cuda_engines.zig").glmCuda(b, b.graph.host, .ReleaseSafe, cuda, mods.core, mods.lanes, mods.heat, mods.api);
+    graphs_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm_safe, .filters = &.{"GLM graphs:"} })).step);
     step.dependOn(&graphs_run.step);
     const profile_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM prompt profile:"} }));
     b.step("test-glm-prompt-profile-host", "Paired prompt-stage event timing, overlap, failure and disabled controls without devices").dependOn(&profile_run.step);
@@ -141,7 +192,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     step.dependOn(&pages_run.step);
     const api = glm.import_table.get("engine_api").?; // the family's own (the shared store's types): one module, one set of types
     const admit_mod = b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_admit.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "engine_api", .module = api }} });
-    const adapter = b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_prompt_pages.zig"), .target = host, .link_libc = true, .imports = &.{ .{ .name = "core", .module = mods.core }, .{ .name = "engine_api", .module = api } } });
+    const adapter = b.createModule(.{ .root_source_file = b.path("zig/src/native/prompt_pages.zig"), .target = host, .link_libc = true, .imports = &.{ .{ .name = "core", .module = mods.core }, .{ .name = "engine_api", .module = api } } });
     const shared_starts = b.addRunArtifact(b.addTest(.{ .root_module = adapter, .filters = &.{"shared request starts:"} }));
     b.step("test-glm-shared-starts-adapter-host", "Snapshot-owned off-grid tails through the actual shared page adapter").dependOn(&shared_starts.step);
     step.dependOn(&shared_starts.step);
@@ -195,7 +246,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     b.step("test-glm-kept-slot-host", "Resident layout partition, strict opt-out parsing and rank agreement without devices").dependOn(&resident.step);
     step.dependOn(&resident.step);
     b.step("test-glm-prompt-settings-host", "Actual opt-in settings and rank agreement on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "prompt K experiment", "TF_GLM_PAIR_EXPERTS", "TF_GLM_PREFILL_OVERLAP", "startup switches", "nvfp4 paired prompt staging bytes", "plan sizes as the Python" } })).step);
-    b.step("test-glm-dsa-columns-host", "GLM DSA output-column sharding, environment and gather planning without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM strict env:", "GLM DSA columns:", "GLM DSA column transport:" } })).step);
+    b.step("test-glm-dsa-columns-host", "GLM DSA output-column sharding, environment and gather planning without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM strict env:", "GLM DSA columns:", "GLM DSA column transport:", "GLM DSA load:" } })).step);
     const preflight = b.createModule(.{
         .root_source_file = b.path("zig/glm_dsa_preflight_host.zig"),
         .target = host,
@@ -235,6 +286,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     prompt_run.has_side_effects = true;
     b.step("test-exl3-prompt-host", "Actual common prompt dispatch and scratch with recording CUDA calls").dependOn(&prompt_run.step);
     b.step("test-glm-keep-seqs-host", "TF_GLM_KEEP_SEQS: a released slot's sequence kept or freed, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM keep seqs:"} })).step);
+    b.step("test-glm-multifill-host", "TF_GLM_MULTI_FILL: the piece plan, its admits and the pass's wire packet").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"multifill"} })).step);
 }
 
 pub fn compile(b: *std.Build, target: std.Build.ResolvedTarget, cuda: *std.Build.Module, mods: anytype, comptime makeGlm: anytype) void {
@@ -242,6 +294,14 @@ pub fn compile(b: *std.Build, target: std.Build.ResolvedTarget, cuda: *std.Build
     const shared_object = b.addObject(.{ .name = "glm-shared-starts-compile", .root_module = b.createModule(.{ .root_source_file = b.path("zig/glm_shared_starts_compile.zig"), .target = target, .optimize = .debug, .imports = &.{.{ .name = "check", .module = shared_check }} }) });
     _ = shared_object.getEmittedBin();
     b.step("compile-glm-shared-starts-host", "Analyze the actual shared request-start device check without a GPU").dependOn(&shared_object.step);
+    const contract = b.addObject(.{ .name = "tfq3-prompt-contract-compile", .root_module = b.createModule(.{
+        .root_source_file = b.path("zig/tests/cuda/tfq3_prompt_compile.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core } },
+    }) });
+    b.step("compile-tfq3-prompt-contract", "Compile the TFQ3 prompt CUDA contract without a device").dependOn(&contract.step);
     const fp8_gate = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/glm_ref_fp8.zig"), .target = target, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm_cuda", .module = makeGlm(b, target, .debug, cuda, mods.core, mods.lanes, mods.heat, mods.api) }, .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core } } });
     const fp8_object = b.addObject(.{ .name = "glm-fp8-gate-compile", .root_module = b.createModule(.{ .root_source_file = b.path("zig/glm_fp8_gate_compile.zig"), .target = target, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "gate", .module = fp8_gate }} }) });
     _ = fp8_object.getEmittedBin();

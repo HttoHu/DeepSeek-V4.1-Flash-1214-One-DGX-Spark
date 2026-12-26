@@ -43,6 +43,7 @@ pub const GateUp = extern struct {
     k: c_int,
     topk: c_int,
     pad: c_int = 0,
+    row_ptrs: u64 = 0,
 };
 
 /// Mirrors RelDown: the grouped pairs' codes [pairs, k] and scales, w2 and its scales; bf16 partials [pairs, n].
@@ -57,12 +58,29 @@ pub const Down = extern struct {
     part: u64,
     n: c_int,
     k: c_int,
+    row_ptrs: u64 = 0,
 };
 
 /// Mirrors RelCombine: grouped partials, pair_of, the shared expert's bf16 rows (optional) into y.
 pub const Combine = extern struct {
     part: u64,
     pair_of: u64,
+    shared: u64 = 0,
+    shared_ld: i64 = 0,
+    y: u64,
+    y_ld: i64,
+    y_col: i64 = 0,
+    m: c_int,
+    n: c_int,
+    topk: c_int,
+    f32: c_int = 0,
+};
+
+/// Mirrors RelTfq6Combine: ey [m, topk, n] bf16 weighted by wts + optional shared [m, n] into y.
+pub const Tfq6Combine = extern struct {
+    ey: u64,
+    wts: u64,
+    wts_ld: i64,
     shared: u64 = 0,
     shared_ld: i64 = 0,
     y: u64,
@@ -88,8 +106,8 @@ pub const Swiglu = extern struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(Group) == 72 and @sizeOf(GateUp) == 176 and @sizeOf(Down) == 72);
-    std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Swiglu) == 64);
+    std.debug.assert(@sizeOf(Group) == 72 and @sizeOf(GateUp) == 184 and @sizeOf(Down) == 80);
+    std.debug.assert(@sizeOf(Combine) == 72 and @sizeOf(Tfq6Combine) == 80 and @sizeOf(Swiglu) == 64);
 }
 
 pub const group_threads = 1024;
@@ -135,6 +153,7 @@ pub const Functions = struct {
     gateup: [3]cuda.Function,
     down: [3]cuda.Function,
     combine: cuda.Function,
+    tfq6_combine: cuda.Function,
     swiglu: cuda.Function,
 
     pub fn resolve(m: cuda.Module) !Functions {
@@ -143,6 +162,7 @@ pub const Functions = struct {
             .gateup = .{ try m.function("tf_dsv41_rel_gateup"), try m.function("tf_dsv41_rel_gateup_prompt"), try m.function("tf_dsv41_rel_gateup_warp") },
             .down = .{ try m.function("tf_dsv41_rel_down"), try m.function("tf_dsv41_rel_down_prompt"), try m.function("tf_dsv41_rel_down_warp") },
             .combine = try m.function("tf_dsv41_rel_combine"),
+            .tfq6_combine = try m.function("tf_dsv41_rel_tfq6_combine"),
             .swiglu = try m.function("tf_dsv41_rel_swiglu_actq"),
         };
         for ([_]Size{ .decode, .prompt }) |size| for ([_]u32{ 2, 1 }, [_]cuda.Function{ f.gateup[@backingInt(size)], f.down[@backingInt(size)] }) |nb, fun| {
@@ -223,6 +243,15 @@ pub const Ops = struct {
         try cuda.launch.launch(o.f.combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
     }
 
+    pub fn tfq6Combine(o: Ops, p: Tfq6Combine) !void {
+        if (p.m <= 0 or p.n <= 0 or p.topk <= 0 or p.ey == 0 or p.wts == 0 or p.wts_ld < p.topk or p.y == 0 or p.y_col < 0 or p.y_ld < p.y_col + p.n) return error.Shape;
+        if (p.shared != 0 and p.shared_ld < p.n) return error.Shape;
+        var args: cuda.Args = .{};
+        args.add(p);
+        const total = @as(u64, @intCast(p.m)) * @as(u64, @intCast(p.n));
+        try cuda.launch.launch(o.f.tfq6_combine, .{ .grid = .{ .x = ctas(total, glue_threads) }, .block = .{ .x = glue_threads } }, o.s, &args);
+    }
+
     pub fn swigluActq(o: Ops, p: Swiglu) !void {
         if (p.m <= 0 or p.n <= 0 or @rem(p.n, 32) != 0 or p.gate_ld < p.n or p.up_ld < p.n) return error.Shape;
         var args: cuda.Args = .{};
@@ -236,13 +265,16 @@ pub const Ops = struct {
 pub fn checkGateUp(p: GateUp) !void {
     try Ops.checkTiles(p.n, p.k);
     if (p.x_ld < p.k or @rem(p.x_ld, 16) != 0 or (p.x + p.x_off) % 16 != 0 or p.xs_ld < @divExact(p.k, 32)) return error.Shape;
-    if (p.w1 % 16 != 0 or p.w3 % 16 != 0 or p.w1 == 0 or p.w3 == 0 or p.s1 == 0 or p.s3 == 0) return error.Shape;
+    if (p.row_ptrs != 0) {
+        if (p.row_ptrs % 8 != 0 or p.w1 % 16 != 0 or p.w3 % 16 != 0 or p.s1 == 0 or p.w3 == 0 or p.s3 == 0) return error.Shape;
+    } else if (p.w1 % 16 != 0 or p.w3 % 16 != 0 or p.w1 == 0 or p.w3 == 0 or p.s1 == 0 or p.s3 == 0) return error.Shape;
 }
 
 /// Down's: whole groups, 16-byte code rows and weight rows.
 pub fn checkDown(p: Down) !void {
     try Ops.checkTiles(p.n, p.k);
     if (p.x % 16 != 0 or p.w2 % 16 != 0 or p.w2 == 0 or p.s2 == 0) return error.Shape;
+    if (p.row_ptrs != 0 and p.row_ptrs % 8 != 0) return error.Shape;
 }
 
 /// Combine's: rows and columns, an output column offset at or past 0 inside its row stride.
@@ -282,6 +314,17 @@ test "release experts: refusals of misaligned weights and code rows, and of a co
     try std.testing.expectError(error.Shape, checkCombine(c));
     c.y_ld = 5128;
     try checkCombine(c);
+    var gu_ssd = gu;
+    gu_ssd.row_ptrs = 64;
+    gu_ssd.w1 = 0;
+    try checkGateUp(gu_ssd);
+    gu_ssd.row_ptrs = 68;
+    try std.testing.expectError(error.Shape, checkGateUp(gu_ssd));
+    var dn_ssd = dn;
+    dn_ssd.row_ptrs = 64;
+    try checkDown(dn_ssd);
+    dn_ssd.row_ptrs = 68;
+    try std.testing.expectError(error.Shape, checkDown(dn_ssd));
 }
 
 test "release experts: the warp tiles cover every active slot's column blocks; shapes refused" {

@@ -684,3 +684,27 @@ pub fn visSpan(o: Ops, feat: u64, delim: u64, span: u64, lh: u32, lw: u32, D: u3
     a.add(@as(c_int, @intCast(D)));
     try o.go(f, .{ total, 1, 1 }, 256, 0, null, &a);
 }
+
+/// Native CUDA Engram _fuse_dec epilogue (TF_DSV41_CUDA_FUSE_DEC).
+pub fn engramFuseDec(o: Ops, x: u64, x_stride: i64, kv: u64, kv_stride: i64, qk: u64, keep: u64, gate: u64, rows: usize, D: usize, eps: f32, clamp: f32, sqrt_d: f32, has_keep: bool, has_gate: bool) !void {
+    const f = o.f.engram_fuse_dec orelse return error.Unsupported;
+    if (rows == 0) return;
+    if (D == 0 or (D & 7) != 0 or x_stride < @as(i64, @intCast(4 * D)) or kv_stride < @as(i64, @intCast(5 * D))) return error.Shape;
+    if ((has_keep and keep == 0) or (has_gate and gate == 0)) return error.Shape;
+    var a: cuda.Args = .{};
+    a.add(x);
+    a.add(x_stride);
+    a.add(kv);
+    a.add(kv_stride);
+    a.add(qk);
+    a.add(keep);
+    a.add(gate);
+    a.add(@as(c_int, @intCast(rows)));
+    a.add(@as(c_int, @intCast(D)));
+    a.add(eps);
+    a.add(clamp);
+    a.add(sqrt_d);
+    a.add(@as(c_int, @intFromBool(has_keep)));
+    a.add(@as(c_int, @intFromBool(has_gate)));
+    try o.go(f, .{ 4, rows, 1 }, 128, 0, null, &a);
+}

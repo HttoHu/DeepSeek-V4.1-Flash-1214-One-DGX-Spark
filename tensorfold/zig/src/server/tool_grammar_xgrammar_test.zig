@@ -74,7 +74,7 @@ pub const Lib = struct {
         return l.mayStop(m);
     }
 
-    fn step(l: Lib, m: *anyopaque, token: []const u8) !bool {
+    pub fn step(l: Lib, m: *anyopaque, token: []const u8) !bool {
         const id = for (vocab[1..], 1..) |v, t| {
             if (std.mem.eql(u8, v, token)) break t;
         } else return error.NotInVocab;
@@ -86,9 +86,14 @@ pub const Lib = struct {
     }
 
     fn mayStop(l: Lib, m: *anyopaque) !bool {
+        return (try l.mask(m))[0] & 1 != 0;
+    }
+
+    /// The tokens the grammar allows next, a bit each.
+    pub fn mask(l: Lib, m: *anyopaque) ![words]u32 {
         var bits: [words]u32 = @splat(0);
         if (l.f.fill(m, @ptrCast(&bits), words) != 0) return error.Fill;
-        return bits[0] & 1 != 0;
+        return bits;
     }
 };
 
@@ -117,6 +122,10 @@ fn qp(comptime key: []const u8, comptime v: []const u8) []const u8 {
 const nested = "{\"a\":[1,{\"b\":null}]}";
 
 const cases = [_]Case{
+    .{ .style = .mistral, .ok = true, .what = "native lookup", .reply = "[TOOL_CALLS]lookup[ARGS]{\"q\":\"hi\",\"n\":2}" },
+    .{ .style = .mistral, .ok = false, .what = "native missing comma", .reply = "[TOOL_CALLS]lookup[ARGS]{\"q\":\"hi\" \"n\":2}" },
+    .{ .style = .mistral, .ok = true, .what = "canonical lookup", .reply = hermes("lookup", "{\"q\":\"hi\",\"n\":2}") },
+    .{ .style = .mistral, .ok = false, .what = "canonical missing comma", .reply = hermes("lookup", "{\"q\":\"hi\" \"n\":2}") },
     .{ .style = .deepseek, .ok = true, .what = "now tz", .reply = dsml("now", param("tz", true, "UTC")) },
     .{ .style = .deepseek, .ok = true, .what = "now after text", .reply = "Let me check.\n\n" ++ dsml("now", param("tz", true, "UTC")) },
     .{ .style = .deepseek, .ok = true, .what = "now nested", .reply = dsml("now", param("tz", true, "UTC") ++ param("opts", false, nested)) },
@@ -140,7 +149,16 @@ const cases = [_]Case{
     .{ .style = .minimax, .ok = true, .what = "minimax after text", .reply = "Let me check.\n" ++ mm("lookup", mp("q", "hi") ++ mp("n", "2")) },
     .{ .style = .minimax, .ok = true, .what = "minimax free names", .reply = mm("now", mp("tz", "UTC") ++ mp("extra", "1")) },
     .{ .style = .minimax, .ok = false, .what = "minimax missing n", .reply = mm("lookup", mp("q", "hi")) },
+    .{ .style = .mistral, .ok = true, .what = "mistral now tz", .reply = mistral("now", "{\"tz\": \"UTC\"}") },
+    .{ .style = .mistral, .ok = true, .what = "mistral after text", .reply = "Let me check.\n" ++ mistral("lookup", "{\"q\": \"hi\", \"n\": 2}") },
+    .{ .style = .mistral, .ok = true, .what = "mistral nested", .reply = mistral("now", "{\"tz\": \"UTC\", \"opts\": " ++ nested ++ "}") },
+    .{ .style = .mistral, .ok = false, .what = "mistral n as text", .reply = mistral("lookup", "{\"q\": \"hi\", \"n\": \"two\"}") },
+    .{ .style = .mistral, .ok = false, .what = "mistral extra", .reply = mistral("lookup", "{\"q\": \"hi\", \"n\": 2, \"x\": 1}") },
+    .{ .style = .mistral, .ok = false, .what = "mistral no n", .reply = mistral("lookup", "{\"q\": \"hi\"}") },
 };
+fn mistral(comptime name: []const u8, comptime args: []const u8) []const u8 {
+    return "[TOOL_CALLS]" ++ name ++ "[ARGS]" ++ args;
+}
 fn mm(comptime name: []const u8, comptime params: []const u8) []const u8 {
     return "]<]minimax[>[<tool_call>\n" ++ "]<]minimax[>[<invoke name=\"" ++ name ++ "\">" ++ params ++ "]<]minimax[>[</invoke>\n" ++ "]<]minimax[>[</tool_call>";
 }
@@ -254,5 +272,6 @@ test "grammar compile through xgrammar: 8,000 optional properties are refused at
 }
 
 test {
+    _ = @import("recipient_grammar_xgrammar_test.zig");
     _ = @import("structural_tag_xgrammar_test.zig");
 }

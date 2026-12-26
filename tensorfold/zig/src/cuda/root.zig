@@ -32,7 +32,13 @@ pub const graph = @import("graph.zig");
 pub const cublaslt = @import("cublaslt.zig");
 pub const one_row = @import("one_row.zig");
 pub const nccl = @import("nccl.zig");
+pub const peer_fabric = @import("peer_fabric.zig");
+pub const peer_fabric_roce = @import("peer_fabric_roce.zig");
+pub const peer_fabric_nccl = @import("peer_fabric_nccl.zig");
+pub const peer_fabric_policy = @import("peer_fabric_policy.zig");
+pub const peer_fabric_deadline = @import("peer_fabric_deadline.zig");
 pub const roce = @import("roce.zig");
+pub const roce_bulk = @import("roce_bulk.zig");
 pub const roce_pair_rule = @import("roce_pair_rule.zig");
 pub const host_wait = @import("host_wait.zig");
 pub const triton = @import("triton.zig");
@@ -50,6 +56,7 @@ pub const mxfp8 = @import("mxfp8.zig");
 pub const exlr8 = @import("exlr8.zig");
 pub const experts_tile = @import("experts_tile.zig");
 pub const nvfp4 = @import("nvfp4.zig");
+pub const nvfp4_prefill = @import("nvfp4_prefill.zig");
 pub const segments = @import("segments.zig");
 pub const grouped = @import("grouped.zig");
 pub const qlinear = @import("qlinear.zig");
@@ -70,6 +77,8 @@ pub const pair_experts = @import("experts_pair.zig");
 pub const affine_experts = @import("affine_experts.zig");
 /// GPTQ int4 g128 routed experts and the dense head (fn_int4.cu): the packer and the launches.
 pub const int4 = @import("int4.zig");
+pub const utq = @import("utq.zig");
+pub const utq_store = @import("utq_store.zig");
 /// FITQ A8 CUDA kernels (fitq_*.cu): repack, producer, dense decode/prefill, fused producers, routed experts.
 pub const fitq = @import("fitq.zig");
 pub const experts32 = @import("experts32.zig");
@@ -94,6 +103,7 @@ pub const sparse_index = @import("sparse_index.zig");
 pub const sparse_rows = @import("sparse_rows.zig");
 pub const sparse_pool = @import("sparse_pool.zig");
 pub const window_attention = @import("window_attention.zig");
+pub const window_vonly = @import("window_vonly.zig");
 pub const moe_glue = @import("moe_glue.zig");
 pub const mla = @import("mla.zig");
 pub const dense_rows = @import("dense_rows.zig");
@@ -162,6 +172,7 @@ test {
     _ = int4;
     _ = @import("sample.zig");
     _ = @import("roce.zig");
+    _ = @import("roce_bulk.zig");
     _ = @import("roce_nap.zig");
     _ = @import("roce_layout.zig");
     _ = @import("roce_pairs.zig");
@@ -210,6 +221,7 @@ test {
     _ = @import("sparse_rows.zig");
     _ = @import("sparse_pool.zig");
     _ = @import("window_attention.zig");
+    _ = @import("window_vonly.zig");
     _ = @import("moe_glue.zig");
     _ = @import("mla.zig");
     _ = @import("dense_rows.zig");
@@ -242,6 +254,7 @@ test {
     _ = @import("graph_cache_ranks_test.zig");
     _ = @import("graph_cache_shapes_test.zig");
     _ = @import("graph_cache_refresh_test.zig");
+    _ = @import("graph_cache_retry_test.zig");
     _ = @import("keyed_graph_test.zig");
     _ = exl3.block.dense;
     _ = exl3.block.experts;
@@ -260,15 +273,10 @@ pub const qwen35_bf16_rows = @import("qwen35_bf16_rows.zig");
 
 test {
     _ = @import("tfq3_lifecycle_test.zig");
+    _ = @import("tfq3_prompt.zig");
 }
 
 test {
     _ = @import("prefill_attribution_test.zig");
     _ = volta_affine;
-}
-
-pub const myelin = @import("myelin/root.zig");
-
-test {
-    _ = myelin;
 }

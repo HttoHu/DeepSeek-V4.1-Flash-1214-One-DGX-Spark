@@ -1,6 +1,7 @@
-//! Valid parse cases for Qwen4 EXL3 environment settings.
-pub fn cases(comptime Case: type) @TypeOf(Cases(Case).all) {
-    return Cases(Case).all;
+//! Valid parse cases for Qwen4 EXL3 environment settings, then Clef-2's fast-tier cases.
+pub fn cases(comptime Case: type) []const Case {
+    const clef = @import("environment_clef_fast.zig").cases(Case);
+    return comptime &(Cases(Case).all ++ clef[0..clef.len].*);
 }
 
 fn Cases(comptime Case: type) type {
@@ -10,6 +11,8 @@ fn Cases(comptime Case: type) type {
             .{ .name = "TF_QWEN4_CUDA_EXL3", .raw = "1", .n = 1 },
             .{ .name = "TF_QWEN4_CUDA_EXL3_ITEMS", .raw = "0", .n = 0 },
             .{ .name = "TF_QWEN4_CUDA_EXL3_ITEMS", .raw = "16", .n = 16 },
+            .{ .name = "TF_QWEN4_CUDA_EXL3_OVERLAP", .raw = "0", .n = 0 },
+            .{ .name = "TF_QWEN4_CUDA_EXL3_OVERLAP", .raw = "1", .n = 1 },
         };
     };
 }

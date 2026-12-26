@@ -2,6 +2,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const json_copy = @import("json_copy.zig");
+const packed_index = @import("packed_prompt_index.zig");
+pub const Pair = @import("pattern_proposer.zig").Pair(Proposer);
 
 /// Optional text-level codec for shadow suffix copies (valid while the proposer lives).
 pub const TextCodec = struct {
@@ -15,9 +17,15 @@ pub const TextCodec = struct {
 pub const Proposer = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
+    /// require_majority's exception: a copy matching at least this many tokens keeps its rows (0: none does).
+    minority_match: u32 = 0,
 
     pub const VTable = struct {
         propose: *const fn (ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32,
+        /// Copies yield in a shared round where fewer than half the streams ask for a majority (shared_copy.zig).
+        require_majority: bool = false,
+        /// A priced proposer's window in a shared round; null takes `propose`.
+        propose_shared: ?*const fn (*anyopaque, []const u32, i64) anyerror![]const u32 = null,
         propose_after: ?*const fn (ptr: *anyopaque, history: []const u32, tail: []const u32, max_draft: i64) anyerror![]const u32 = null,
         voted: ?*const fn (ptr: *anyopaque) bool = null,
         last_match: *const fn (ptr: *anyopaque) i64,
@@ -27,6 +35,8 @@ pub const Proposer = struct {
         priced: bool = false,
         /// Every non-forced round of the stream, whatever drafted it: the window's rows and its drafts kept.
         round: ?*const fn (ptr: *anyopaque, rows: u32, kept: u32) void = null,
+        /// Whether the current copy can bypass neural chain generation; null retains the ordinary copy policy.
+        skip_chain: ?*const fn (ptr: *anyopaque, count: usize) bool = null,
     };
 
     /// Tokens valid until the next `propose`.
@@ -43,6 +53,12 @@ pub const Proposer = struct {
     pub fn eligible(p: Proposer, minimum: i64) bool {
         if (p.lastMatch() >= minimum) return true;
         return if (p.vtable.voted) |check| check(p.ptr) else false;
+    }
+
+    /// A priced proposer's window: its shared form in a shared round when it has one, else its own.
+    pub fn pricedWindow(p: Proposer, context: []const u32, limit: i64, alone: bool) ![]const u32 {
+        if (!alone) if (p.vtable.propose_shared) |shared| return shared(p.ptr, context, limit);
+        return p.propose(context, limit);
     }
 
     pub fn lastMatch(p: Proposer) i64 {
@@ -67,29 +83,53 @@ pub const max_ngram = 8;
 const Key = [max_ngram]u32;
 
 pub const Params = struct {
+    indexed_suffix: bool = false,
     ngram: usize = 3,
     min_match: i64 = 6,
     vote_below: i64 = 0,
+    prior_reply: []const u32 = &.{},
     max_extension: i64 = 64,
     /// Asks (`propose` or `proposeAfter` calls with room) left empty after `window` rejected proposals in a row.
     silence_rounds: i64 = 16,
     window: usize = 4,
     confident_match: i64 = 24,
+    /// The verbatim bar for carrying a window alone: a `.raw` match of this much context (0: never).
+    skip_match: i64 = 10,
+    /// How many copied tokens the high bar needs: `min(asked, skip_span)` of them.
+    skip_span: i64 = 6,
     codec: ?TextCodec = null,
     prompt_len: usize = 0,
     /// Earlier positions of the query n-gram a lookup compares, newest first (0: all of them).
     max_scan: usize = 0,
-    /// Chain index (newest pos + prev link) vs per-n-gram list; both give the same proposals.
+    /// Packed position chains vs per-n-gram lists; both give the same proposals.
     chain: bool = true,
 };
 
-/// Continuations backed by enough matching context; silent for `silence_rounds` asks (not rounds) after rejections.
+/// Optional opt-in edit-aware rolling suffix-copy drafter hooks (`TF_EDIT_COPY_DRAFT=1`, null by default).
+pub const EditCopyHooks = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        propose: *const fn (ctx: *anyopaque, history: []const u32, tail: []const u32, max_draft: i64) anyerror![]const u32,
+        observe: *const fn (ctx: *anyopaque, proposed: i64, accepted: i64) void,
+        round: *const fn (ctx: *anyopaque, rows: u32, kept: u32) void,
+        skip_chain: *const fn (ctx: *anyopaque, count: usize) bool,
+        last_match: *const fn (ctx: *anyopaque) i64,
+        last_end: *const fn (ctx: *anyopaque) usize,
+        corroborated: *const fn (ctx: *anyopaque) bool,
+        deinit: *const fn (ctx: *anyopaque, gpa: Allocator) void,
+    };
+};
+
+/// Continuations with enough matching context; silent for `silence_rounds` asks after rejection, not rounds.
 pub const SuffixLookup = struct {
     gpa: Allocator,
     params: Params,
+    suffix: ?@import("suffix_index.zig").Index = null,
+    edit_copy: ?EditCopyHooks = null,
     index: std.AutoHashMapUnmanaged(Key, std.ArrayList(u32)) = .empty,
-    head: std.AutoHashMapUnmanaged(Key, u32) = .empty, // chain: each n-gram's newest position
-    prev: std.ArrayList(u32) = .empty, // chain: a position's previous position of the same n-gram (none: maxInt)
+    compact: packed_index.Index = .{},
     indexed: usize = 0,
     last_key: Key = undefined,
     recent: std.ArrayList(i64) = .empty,
@@ -99,11 +139,14 @@ pub const SuffixLookup = struct {
     proposed_tokens: i64 = 0,
     judged_tokens: i64 = 0,
     accepted_tokens: i64 = 0,
+    voted_tokens: u64 = 0,
+    voted_accepted: u64 = 0,
     silenced_rounds: i64 = 0, // asks the silence answered empty (Python's name: a round may ask more than once)
     last_match: i64 = 0,
     last_confident: bool = false,
     last_end: usize = 0, // the history index the last match's continuation starts at
-    last_source: enum { none, raw, json, vote } = .none,
+    replay: @import("replay_draft.zig").Replay = .{},
+    last_source: enum { none, raw, json, vote, replay } = .none,
     json: json_copy.JsonCopy,
 
     pub fn init(gpa: Allocator, params: Params) !SuffixLookup {
@@ -111,20 +154,26 @@ pub const SuffixLookup = struct {
         if (params.min_match < @as(i64, @intCast(params.ngram))) return error.MinMatchBelowNgram;
         var p = params;
         p.window = @max(1, p.window);
-        return .{ .gpa = gpa, .params = p, .json = .init(gpa) };
+        return .{ .gpa = gpa, .params = p, .json = .init(gpa), .suffix = if (p.indexed_suffix) try .init(gpa, 8192) else null };
     }
 
     pub fn deinit(s: *SuffixLookup) void {
+        if (s.edit_copy) |ec| {
+            ec.vtable.deinit(ec.ctx, s.gpa);
+            s.edit_copy = null;
+        }
+        if (s.suffix) |*x| x.deinit();
         s.json.deinit();
         s.clearIndex();
         s.index.deinit(s.gpa);
-        s.head.deinit(s.gpa);
-        s.prev.deinit(s.gpa);
+        s.compact.deinit(s.gpa);
         s.recent.deinit(s.gpa);
         s.out.deinit(s.gpa);
     }
 
     pub fn proposer(s: *SuffixLookup) Proposer {
+        if (s.edit_copy != null) return .{ .ptr = s, .vtable = &edit_copy_vtable };
+        if (s.suffix != null) return .{ .ptr = s, .vtable = &indexed_vtable };
         return .{ .ptr = s, .vtable = if (s.params.vote_below > 0) &vtable else &inactive_vtable };
     }
 
@@ -134,6 +183,44 @@ pub const SuffixLookup = struct {
         result.voted = null;
         break :blk result;
     };
+    const indexed_vtable: Proposer.VTable = blk: {
+        var result = inactive_vtable;
+        result.skip_chain = skipChain;
+        result.round = indexedRound;
+        result.voted = corroborated;
+        break :blk result;
+    };
+    const edit_copy_vtable: Proposer.VTable = blk: {
+        var result = inactive_vtable;
+        result.skip_chain = editCopySkipChain;
+        result.round = editCopyRound;
+        result.voted = editCopyCorroborated;
+        break :blk result;
+    };
+    fn editCopySkipChain(ptr: *anyopaque, count: usize) bool {
+        return if (@as(*SuffixLookup, @ptrCast(@alignCast(ptr))).edit_copy) |ec| ec.vtable.skip_chain(ec.ctx, count) else false;
+    }
+    fn editCopyCorroborated(ptr: *anyopaque) bool {
+        return if (@as(*SuffixLookup, @ptrCast(@alignCast(ptr))).edit_copy) |ec| ec.vtable.corroborated(ec.ctx) else false;
+    }
+    fn editCopyRound(ptr: *anyopaque, rows: u32, kept: u32) void {
+        if (@as(*SuffixLookup, @ptrCast(@alignCast(ptr))).edit_copy) |ec| ec.vtable.round(ec.ctx, rows, kept);
+    }
+
+    fn skipChain(ptr: *anyopaque, count: usize) bool {
+        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+        return s.last_match == 10 and count >= 6;
+    }
+
+    fn corroborated(ptr: *anyopaque) bool {
+        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+        return s.last_match >= 3;
+    }
+
+    fn indexedRound(ptr: *anyopaque, _: u32, _: u32) void {
+        const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
+        s.suffix.?.round();
+    }
 
     fn proposeFn(ptr: *anyopaque, context: []const u32, max_draft: i64) anyerror![]const u32 {
         const s: *SuffixLookup = @ptrCast(@alignCast(ptr));
@@ -169,8 +256,7 @@ pub const SuffixLookup = struct {
         var it = s.index.valueIterator();
         while (it.next()) |list| list.deinit(s.gpa);
         s.index.clearRetainingCapacity();
-        s.head.clearRetainingCapacity();
-        s.prev.clearRetainingCapacity();
+        s.compact.clear();
     }
 
     fn keyAt(s: *const SuffixLookup, context: []const u32, end: usize) Key {
@@ -184,14 +270,7 @@ pub const SuffixLookup = struct {
         const n = s.params.ngram;
         var position = @max(s.indexed, n - 1);
         if (s.params.chain) {
-            if (s.prev.items.len < position) try s.prev.appendNTimes(s.gpa, none, position - s.prev.items.len);
-            try s.head.ensureUnusedCapacity(s.gpa, @intCast(context.len - @min(context.len, position)));
-            try s.prev.ensureTotalCapacity(s.gpa, context.len);
-            while (position < context.len) : (position += 1) {
-                const got = s.head.getOrPutAssumeCapacity(s.keyAt(context, position + 1));
-                s.prev.appendAssumeCapacity(if (got.found_existing) got.value_ptr.* else none);
-                got.value_ptr.* = @intCast(position);
-            }
+            try s.compact.extend(s.gpa, n, context);
             s.indexed = context.len;
             return;
         }
@@ -224,7 +303,7 @@ pub const SuffixLookup = struct {
         var key: Key = @splat(0xFFFF_FFFF);
         for (key[0..n], len - n..) |*k, i| k.* = joined(history, tail, i);
         var cursor: Cursor = if (s.params.chain)
-            .{ .chain = .{ .at = s.head.get(key) orelse return .{}, .prev = s.prev.items } }
+            .{ .chain = s.compact.cursor(key[0..n]) }
         else
             .{ .list = .{ .left = (s.index.get(key) orelse return .{}).items } };
         var recent = cursor;
@@ -263,6 +342,22 @@ pub const SuffixLookup = struct {
 
     /// Match history followed by a drafted tail; only history supplies candidates and copied tokens.
     pub fn proposeAfter(s: *SuffixLookup, history: []const u32, tail: []const u32, max_draft: i64) ![]const u32 {
+        if (s.edit_copy) |ec| {
+            const got = try ec.vtable.propose(ec.ctx, history, tail, max_draft);
+            s.last_match = ec.vtable.last_match(ec.ctx);
+            s.last_end = ec.vtable.last_end(ec.ctx);
+            if (got.len > 0) {
+                s.proposals += 1;
+                s.proposed_tokens += @intCast(got.len);
+            }
+            return got;
+        }
+        if (s.suffix) |*x| {
+            const got = x.propose(history, tail, @intCast(@max(0, max_draft)));
+            s.last_match = @intCast(x.matched);
+            s.last_end = x.at;
+            return got;
+        }
         const n = s.params.ngram;
         s.out.clearRetainingCapacity();
         s.last_match = 0;
@@ -277,6 +372,16 @@ pub const SuffixLookup = struct {
             s.json = .init(s.gpa);
         }
         if (max_draft <= 0) return s.out.items;
+        if (s.params.prior_reply.len != 0 and history.len >= s.params.prompt_len) {
+            if (s.replay.propose(s.params.prior_reply, history[s.params.prompt_len..], tail, @intCast(max_draft))) |m| {
+                s.last_source = .replay;
+                s.last_match = @intCast(m.matched);
+                s.last_end = history.len;
+                s.proposals += 1;
+                s.proposed_tokens += @intCast(m.tokens.len);
+                return m.tokens;
+            }
+        }
         const raw = try s.matchRaw(history, tail, max_draft);
         const want_len: usize = @intCast(max_draft);
         if (!raw.voted and raw.count >= want_len and raw.len >= s.params.confident_match) return s.emitRaw(history, raw);
@@ -288,15 +393,15 @@ pub const SuffixLookup = struct {
             if (s.json.built) {
                 const jm = s.json.match(history, tail, n, s.params.min_match, s.params.max_extension);
                 if (jm.len >= s.params.min_match and (raw.voted or raw.count == 0 or jm.len > raw.len)) {
-                    const count = @min(s.json.tokens.len - jm.end, want_len);
-                    if (count > 0) {
-                        try s.out.appendSlice(s.gpa, s.json.tokens[jm.end..][0..count]);
+                    const cont = s.json.continuation(jm.end, want_len);
+                    if (cont.len > 0) {
+                        try s.out.appendSlice(s.gpa, cont);
                         s.last_source = .json;
                         s.last_match = jm.len;
                         s.last_confident = jm.len >= s.params.confident_match;
                         s.last_end = @min(jm.end, prompt_end);
                         s.proposals += 1;
-                        s.proposed_tokens += @intCast(count);
+                        s.proposed_tokens += @intCast(cont.len);
                         return s.out.items;
                     }
                 }
@@ -317,20 +422,15 @@ pub const SuffixLookup = struct {
         return s.out.items;
     }
 
-    const none = std.math.maxInt(u32);
-
     /// An n-gram's earlier positions, newest first: the chain's links, or the list read backwards.
     const Cursor = union(enum) {
-        chain: struct { at: u32, prev: []const u32 },
+        chain: packed_index.Cursor,
         list: struct { left: []const u32 },
 
         fn next(c: *Cursor) ?u32 {
             switch (c.*) {
                 .chain => |*x| {
-                    if (x.at == none) return null;
-                    const at = x.at;
-                    x.at = x.prev[at];
-                    return at;
+                    return x.next();
                 },
                 .list => |*x| {
                     if (x.left.len == 0) return null;
@@ -346,10 +446,43 @@ pub const SuffixLookup = struct {
         return if (i < history.len) history[i] else tail[i - history.len];
     }
 
+    fn allAnchor(tokens: []const u32, anchor: u32) bool {
+        for (tokens) |t| if (t != anchor) return false;
+        return true;
+    }
+
+    /// A `.raw` match of `skip_match` context and `min(asked, skip_span)` copies can carry the window alone.
+    pub fn skipsDrafter(s: *const SuffixLookup, history: []const u32, asked: u32) bool {
+        if (s.params.skip_match <= 0 or s.last_source != .raw or s.last_match < s.params.skip_match) return false;
+        const bar: usize = @intCast(s.params.skip_match);
+        if (history.len < bar or asked == 0) return false;
+        const anchor = history[history.len - 1];
+        if (allAnchor(history[history.len - bar ..], anchor)) return false;
+        const span: usize = @intCast(@min(asked, @as(u32, @intCast(@max(0, s.params.skip_span)))));
+        if (s.out.items.len < span) return false;
+        return !allAnchor(s.out.items, anchor);
+    }
+
     pub fn observe(s: *SuffixLookup, proposed: i64, accepted: i64) !void {
         s.judged_tokens += proposed;
         s.accepted_tokens += accepted;
         if (proposed <= 0) return;
+        if (s.edit_copy) |ec| {
+            ec.vtable.observe(ec.ctx, proposed, accepted);
+            return;
+        }
+        if (s.suffix) |*x| {
+            x.observe(@intCast(proposed), @intCast(@max(0, accepted)));
+            return;
+        }
+        if (s.last_source == .vote) {
+            s.voted_tokens +|= @intCast(proposed);
+            s.voted_accepted +|= @intCast(accepted);
+        }
+        if (s.last_source == .replay) {
+            s.replay.observe(@intCast(proposed), @intCast(accepted));
+            return;
+        }
         if (s.last_source == .json) {
             s.json.observe(proposed, accepted, s.params.window, s.params.silence_rounds);
             return;

@@ -240,8 +240,8 @@ pub const GpuTarget = struct {
             if (save_at) |s_at| {
                 const cut: usize = @intCast(s_at);
                 try t.f.prefill(eff_ids[at..cut]);
-                // full mode: the piece's last rows to the drafter first, so the snapshot's drafter rings hold them
-                if (pf.state(t.f).mode == .full) try t.handTaps(slot);
+                // full mode (and cone, whose calls end full): the piece's last rows to the drafter before the snapshot
+                if (pf.state(t.f).mode != .replay) try t.handTaps(slot);
                 _ = try t.sessions.?.savePrompt();
                 try t.f.prefill(eff_ids[cut .. at + sp.prefill]);
             } else try t.f.prefill(rest[0..sp.prefill]);
@@ -403,7 +403,7 @@ pub const GpuTarget = struct {
                 if (err == error.PoolExhausted) t.abandon(slot);
                 return err;
             };
-            @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, s_at >= ced.session_min) catch |err| {
+            @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode != .replay, s_at >= ced.session_min) catch |err| {
                 if (err == error.PoolExhausted) t.abandon(slot);
                 return err;
             };
@@ -414,7 +414,7 @@ pub const GpuTarget = struct {
                     if (err == error.PoolExhausted) t.abandon(slot);
                     return err;
                 };
-                @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, false) catch |err| {
+                @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode != .replay, false) catch |err| {
                     if (err == error.PoolExhausted) t.abandon(slot);
                     return err;
                 };
@@ -426,7 +426,7 @@ pub const GpuTarget = struct {
             if (err == error.PoolExhausted) t.abandon(slot);
             return err;
         };
-        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode == .full, allow_save and end >= ced.session_min) catch |err| {
+        @import("piece_handoff.zig").finish(End{ .target = t, .slot = slot }, pf.state(t.f).mode != .replay, allow_save and end >= ced.session_min) catch |err| {
             if (err == error.PoolExhausted) t.abandon(slot);
             return err;
         };
@@ -647,7 +647,7 @@ pub const GpuTarget = struct {
 
     fn taps(p: *anyopaque, slot: u32) iface.Taps {
         const t = self_(p);
-        if (t.rows) |b| if (b.tapsOf(slot)) |x| return .{ .address = x.address, .rows = x.rows, .stride = @intCast(t.f.cfg.dspark_targets.items().len * t.f.cfg.hidden) };
+        if (t.rows) |b| if (b.tapsOf(slot)) |x| return .{ .address = x.address, .rows = x.rows, .stride = @intCast(t.f.cfg.dspark_targets.items().len * t.f.cfg.hidden), .map = x.map };
         const n: u32 = if (t.f.slot.pending) |w| w.n else @intCast(t.f.ids.len);
         const D: u32 = t.f.cfg.hidden;
         const k: u32 = @intCast(t.f.cfg.dspark_targets.items().len);

@@ -7,8 +7,19 @@ const pc = @import("prompt_cache.zig");
 const LaneHost = host.LaneHost;
 const Job = LaneHost.Job;
 
-/// A job's drafter freed: the family's (LaneHost.proposers) or the built-in one.
+fn soloStream(ctx: *const anyopaque) bool {
+    const h: *const LaneHost = @ptrCast(@alignCast(ctx));
+    return h.core.alone and h.admitted.items.len <= 1;
+}
+
+/// Free a job's proposer and optional hint after stream teardown, including a retry's abandoned stream.
 pub fn freeProposer(h: *LaneHost, job: *Job) void {
+    if (job.patterns) |patterns| h.gpa.destroy(patterns);
+    job.patterns = null;
+    if (job.started) {
+        @import("lane_hint.zig").close(h.gpa, job.stream.draft_hint);
+        job.stream.draft_hint = null;
+    }
     if (job.custom) |c| h.proposers.?.free(h.proposers.?.ctx, c) else job.proposer.deinit();
     job.custom = null;
 }
@@ -32,11 +43,11 @@ pub fn open(h: *LaneHost, job: *Job) bool {
     var effective_prompt: []const u32 = r.prompt;
     var effective_max_new: u32 = r.max_tokens;
     var memory_active = false;
-    // one version for the whole request: memory ops run on this thread, so none lands between this read and the route
+    // One version per request: memory ops run on this thread, so none lands between this read and the route.
     if (h.folded_memory) |fm| if (h.info_.folded_memory) if (fm.version) |v| {
         job.memory_version = v(fm.ctx);
     };
-    // the latest user turn's memory gate, where the engine serves learning (Info.folded_memory, --slide); never scoped
+    // Latest user turn's memory gate for engine learning (Info.folded_memory, --slide); never scoped.
     if (h.folded_memory) |fm| if (h.info_.folded_memory and !job.memory_refused and r.scope == 0 and fm.hasUnits(fm.ctx) and !r.untaught and r.memory_query.len > 0 and r.images.len == 0 and !r.promptOnly() and r.prompt_logprobs == null) {
         if (fm.routeAndCompose(fm.ctx, r.memory_query)) |maybe_snap| {
             if (maybe_snap) |handle| {
@@ -90,7 +101,30 @@ pub fn open(h: *LaneHost, job: *Job) bool {
             ps.make_with_prediction.?(ps.ctx, h.gpa, r.prompt, r.prediction, r.eos)
         else
             ps.make(ps.ctx, h.gpa, r.prompt, r.eos)) catch return !h.drop(job, "the drafter could not start");
-    } else job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .vote_below = if (h.core.cfg.suffix_vote) h.core.cfg.enter_match else 0, .codec = r.copy_codec, .prompt_len = effective_prompt.len }) catch return !h.drop(job, "the drafter could not start");
+    } else {
+        job.proposer = lanes.SuffixLookup.init(h.gpa, .{ .min_match = h.min_match, .indexed_suffix = h.core.cfg.indexed_suffix and r.drafts and !h.core.cfg.edit_copy_draft, .vote_below = if (h.core.cfg.suffix_vote) h.core.cfg.enter_match else 0, .prior_reply = if (r.drafts) r.draft_token_ids else &.{}, .codec = r.copy_codec, .prompt_len = effective_prompt.len }) catch return !h.drop(job, "the drafter could not start");
+        if (h.core.cfg.edit_copy_draft and r.drafts) {
+            const cap: u16 = @intCast(@min(@max(h.core.cfg.max_copy, 1), 64));
+            @import("lane_edit_copy.zig").attach(h.gpa, &job.proposer, cap, h.core.cfg.family_mtp or h.core.cfg.most_drafts > 0) catch {
+                job.proposer.deinit();
+                return !h.drop(job, "the edit-copy drafter could not start");
+            };
+        }
+    }
+    var proposer = job.custom orelse job.proposer.proposer();
+    if (r.drafts) if (r.draft_patterns) |patterns| {
+        job.patterns = h.gpa.create(lanes.proposer.Pair) catch {
+            freeProposer(h, job);
+            return !h.drop(job, "the pattern proposer could not start");
+        };
+        job.patterns.?.* = .init(proposer, patterns);
+        proposer = job.patterns.?.proposer();
+    };
+    if (r.drafts and lanes.tail_pattern.attachable(h.core.cfg, proposer, r.sampling, r.structure != null or r.call != null)) {
+        job.tail_patterns = .initSolo(proposer, .{ .ctx = h, .check = soloStream });
+        job.tail_patterns.tail.widen(h.core.cfg.pattern_rows);
+        proposer = job.tail_patterns.proposer();
+    }
     const recall = if (memory_active) null else recalls.reader(h, job);
     // Ours until Stream.init succeeds: the stream only borrows it, and a stream that never starts never frees it.
     const reply_grammar = if (r.structure) |st| h.constraint(st) catch |e| {
@@ -98,6 +132,12 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         recalls.release(job);
         return !h.drop(job, if (e == error.OutOfMemory) "out of memory" else "the reply's grammar could not start (xgrammar)");
     } else null;
+    const reply_hint = @import("lane_hint.zig").open(h.gpa, r) catch {
+        freeProposer(h, job);
+        recalls.release(job);
+        if (reply_grammar) |g| g.deinit(h.gpa);
+        return !h.drop(job, "out of memory");
+    };
     job.stream = lanes.Stream.init(h.gpa, .{
         .id = "request",
         .prompt = effective_prompt,
@@ -108,7 +148,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .sampling = r.sampling,
         .penalties = r.penalties,
         .drafts = r.drafts,
-        .proposer = job.custom orelse job.proposer.proposer(),
+        .proposer = proposer,
         .recall = recall,
         .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
         .cancel_check = .{ .ptr = job, .check = LaneHost.cancelled },
@@ -127,6 +167,7 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         .shared_prefixes = if (memory_active) &.{} else r.shared_prefixes,
         .reuse = reuse,
         .grammar = reply_grammar,
+        .draft_hint = reply_hint,
         .decode_spans = if (memory_active) &.{} else h.spans(r),
         .decide = r.decide,
         .untaught = r.untaught,
@@ -139,9 +180,24 @@ pub fn open(h: *LaneHost, job: *Job) bool {
         freeProposer(h, job);
         recalls.release(job);
         if (reply_grammar) |g| g.deinit(h.gpa);
+        @import("lane_hint.zig").close(h.gpa, reply_hint);
         return !h.drop(job, "out of memory");
     };
+    const wiring = @import("agent_loop/runtime_wiring.zig");
+    const engine_meta: lanes.stream.CheckpointMeta = .{
+        .weight_revision_hash = wiring.modelRevisionHash(h.info_),
+        .kv_layout_tag = wiring.engineKvLayoutTag(h.info_),
+        .reasoning_boundary_tag = @intFromBool(h.info_.reasoning),
+        .recurrent_only = false,
+        .stamped = true,
+    };
+    var stream_meta = engine_meta;
+    stream_meta.tenant_salt_hash = wiring.tenantSaltHash(r.cacheSalt());
+    job.stream.checkpoint_meta = stream_meta;
+    if (!h.core.preempt.active_meta.stamped) h.core.preempt.active_meta = engine_meta;
+    if (h.core.preempt.resume_validator == null) h.core.preempt.resume_validator = wiring.PartialResumeAdapter.validator();
     job.started = true;
+    @import("lane_host_mem_governor.zig").opened(h, job);
     @import("lane_host_load.zig").began(h, job); // the fill shows here
     job.began = std.Io.Clock.awake.now(h.io).toNanoseconds();
     return true;
@@ -151,6 +207,9 @@ pub fn open(h: *LaneHost, job: *Job) bool {
 fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
     const store = job.promptStore().?;
     if (store.confidential_keep and job.request.keep_s == 0) return .{}; // opt-in only: it asked no keep
+    if (h.elastic) |pool| {
+        if (job.request.scope == 0 and !job.request.salted and job.request.images.len == 0) pool.prepare(h, job.cacheKey().len);
+    }
     job.kept0 = store.counts.kept; // before the lookup: a failed one reports no keep it did not make
     const lookup_log = @import("prompt_cache_lookup_log.zig");
     const l = (if (job.request.scope != 0) scopedLookup(h, job, store) else @import("lane_cache_queue.zig").lookup(h, job)) catch |e| {
@@ -158,10 +217,19 @@ fn kept(h: *LaneHost, job: *Job) lanes.stream.Reuse {
         return .{};
     };
     lookup_log.succeeded(store);
+    var reuse_saved: ?pc.Saved = if (l.entry) |e| e.saved else null;
+    if (l.entry) |e| if (store.ram_compress) |rc| {
+        reuse_saved = rc.materialize(e.saved) catch |err| {
+            store.resumedWithReason(e, job.cacheKey(), err);
+            h.gpa.free(l.marks);
+            return .{};
+        };
+        job.materialized_saved = reuse_saved;
+    };
     job.entry = l.entry;
     job.why = l.why;
     job.marks = l.marks;
-    return .{ .saved = if (l.entry) |e| e.saved else null, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted }, .remote = if (l.entry) |e| e.remote else false, .generation = job.request_gen };
+    return .{ .saved = reuse_saved, .at = if (l.entry) |e| e.at else 0, .marks = l.marks, .hook = .{ .ptr = job, .at = Job.kept, .interrupted = Job.interrupted }, .remote = if (l.entry) |e| e.remote else false, .spliced = if (l.entry) |e| e.spliced else false, .generation = job.request_gen };
 }
 
 /// #2349: a scoped job's lookup in its scope's own store, keyed as the shared lookup is; never the shared store.
@@ -170,11 +238,18 @@ fn scopedLookup(h: *LaneHost, job: *Job, store: *pc.Store) !pc.Lookup {
     const previous_messages = store.message_starts;
     store.message_starts = r.message_starts;
     defer store.message_starts = previous_messages;
+    const previous_reasoning_at = store.reasoning_open_at;
+    store.reasoning_open_at = r.reasoning_open_at;
+    defer store.reasoning_open_at = previous_reasoning_at;
+    const previous_reasoning_tok = store.reasoning_open_token;
+    store.reasoning_open_token = r.reasoning_open_token;
+    defer store.reasoning_open_token = previous_reasoning_tok;
     return store.lookupUserFrame(h.gpa, job.cacheKey(), r.bornLen(), r.history_len, r.rewind_len, r.user_end, r.shared_prefixes, r.chunks, h.spans(r), r.images, job.frame);
 }
 
 /// A lent state gone at the job's first call: looked up again as at admission, with its fill and load hint.
 pub fn lookAgain(h: *LaneHost, job: *Job) void {
+    job.dropMaterialized();
     h.gpa.free(job.marks);
     job.marks = &.{};
     job.cache_promise = .{};
