@@ -247,7 +247,12 @@ pub fn commitAt(f: *Forward, n: u32, row0: usize) !void {
 /// `commitAt` with carries from rows of "w.<pre>L<i>.proj" (TBO's B: "b~") ending at row `n`; the slot advances `adv`.
 pub fn commitRoles(f: *Forward, n: u32, row0: usize, comptime pre: []const u8, adv: u32) !void {
     const p = f.slot.pending orelse return error.BadWindow;
-    if (f.sess) |x| if (x.reserve) |reserve| try reserve(x.ptr, f.ids[0..adv]);
+    const commit_ids: []const u32 = if (f.sess_ids) |sids| blk: {
+        const lo: usize = @intCast(p.start);
+        if (lo + adv <= sids.len) break :blk sids[lo .. lo + adv];
+        break :blk f.ids[0..adv];
+    } else f.ids[0..adv];
+    if (f.sess) |x| if (x.reserve) |reserve| try reserve(x.ptr, commit_ids);
     const r = f.runner;
     var nb: [64]u8 = undefined;
     var la = std.heap.ArenaAllocator.init(f.gpa);
@@ -262,7 +267,7 @@ pub fn commitRoles(f: *Forward, n: u32, row0: usize, comptime pre: []const u8, a
     if (f.engram) |h| tailOf(&f.slot, f.ids[0..adv], h.max_ngram - 1);
     f.slot.pos = p.start + adv;
     f.slot.pending = null;
-    if (f.sess) |x| try x.commit(x.ptr, f.ids[0..adv]);
+    if (f.sess) |x| try x.commit(x.ptr, commit_ids);
 }
 
 /// Engram's tail after committing `ids`: (tail + ids)[-keep:].

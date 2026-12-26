@@ -7,6 +7,11 @@ pub const Resumed = struct { at: u64 = 0, damaged: bool = false, miss: @import("
 /// A failed cache restore loses its shared-page credit; re-price the empty slot before any prompt row runs.
 pub fn resumeRequest(s: anytype, prompt: []const u32, max_new: u64) !Resumed {
     const hit = try s.find(prompt);
+    return resumeWithHit(s, prompt, max_new, hit);
+}
+
+/// Like `resumeRequest`, using a caller-validated `hit` (e.g. vision prompts filtering unsafe cut points).
+pub fn resumeWithHit(s: anytype, prompt: []const u32, max_new: u64, hit: ?@import("kv").sessions.store.Hit) !Resumed {
     const r = try apply(s, prompt, max_new, hit);
     if (r.damaged) {
         try afterMiss(s, prompt, max_new);

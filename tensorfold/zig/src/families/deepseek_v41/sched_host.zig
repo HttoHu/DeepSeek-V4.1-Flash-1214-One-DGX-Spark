@@ -5,6 +5,8 @@ const api = @import("engine_api");
 const kv = @import("kv");
 const target = @import("target.zig");
 const sg = @import("sessions_gpu.zig");
+const ced = @import("ced.zig");
+const vision_cache = @import("vision_cache.zig");
 
 const sched = kv.sched;
 const Hit = kv.sessions.store.Hit;
@@ -148,7 +150,12 @@ pub const SchedHost = struct {
         const h = self(ctx);
         std.debug.assert(key == h.cur.key);
         const ss = h.gt.sessions.?;
-        const x = try ss.find(h.cur.prompt);
+        const x = if (h.cur.images.len > 0) blk: {
+            const cids = try vision_cache.buildCacheIds(h.gpa, h.cur.prompt, h.cur.images);
+            defer h.gpa.free(cids);
+            const raw = try ss.find(cids);
+            break :blk if (raw) |hit| (if (vision_cache.isSafeResume(hit.pos, h.cur.images, ced.keep)) hit else null) else null;
+        } else try ss.find(h.cur.prompt);
         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
     }
 

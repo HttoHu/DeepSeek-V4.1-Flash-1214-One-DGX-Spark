@@ -52,6 +52,8 @@ pub fn steps(b: *std.Build) void {
             b.step("test-rows-dsv41-snapshot-host", "Borrowed snapshot blobs preserve bytes and descriptors across allocation failures").dependOn(&b.addRunArtifact(snapshots).step);
             const startup = b.addTest(.{ .root_module = root, .filters = &.{"DeepSeek strict env:"} });
             b.step("test-dsv41-startup-env-host", "Actual DeepSeek startup environment checks before resources").dependOn(&b.addRunArtifact(startup).step);
+            const vision_cache = b.addTest(.{ .root_module = root, .filters = &.{ "vision cache", "buildVidIdsFrom" } });
+            b.step("test-dsv41-vision-cache-host", "DeepSeek post-image prefix caching (RAM + NVMe sessions.Store)").dependOn(&b.addRunArtifact(vision_cache).step);
         }
     }
     inline for (.{ false, true }) |cross| {

@@ -14,6 +14,7 @@ const ced = @import("ced.zig");
 const pf = @import("forward_prefill.zig");
 const gg = @import("grammar_gpu.zig");
 const lp = @import("logprob_gpu.zig");
+const vision_cache = @import("vision_cache.zig");
 const LogRow = lanes.logprob.Row;
 
 pub const Error = error{ TreeWindow, Sampling, Slots, NotAChain, WindowRows };
@@ -76,8 +77,9 @@ pub const GpuTarget = struct {
 
     const SlotVision = struct {
         vid_ids: []u32,
-        vrows: @import("vision_cuda.zig").Rows,
-        text_end: usize,
+        cache_ids: []u32,
+        vrows: ?@import("vision_cuda.zig").Rows = null,
+        spans: []vision_cache.Span,
         save_at: ?u64 = null,
         saved: bool = false,
     };
@@ -106,24 +108,18 @@ pub const GpuTarget = struct {
     fn clearSlotVision(t: *GpuTarget, slot: u32) void {
         if (slot >= t.slot_vision.len) return;
         if (t.slot_vision[slot]) |*sv| {
-            if (t.f.vision == @as(?*anyopaque, @ptrCast(&sv.vrows))) t.f.vision = null;
-            sv.vrows.deinit();
+            if (sv.vrows) |*vr| {
+                if (t.f.vision == @as(?*anyopaque, @ptrCast(vr))) t.f.vision = null;
+                vr.deinit();
+            }
+            if (t.f.sess_ids) |sids| if (sids.ptr == sv.cache_ids.ptr) {
+                t.f.sess_ids = null;
+            };
+            t.f.gpa.free(sv.spans);
+            t.f.gpa.free(sv.cache_ids);
             t.f.gpa.free(sv.vid_ids);
             t.slot_vision[slot] = null;
         }
-    }
-
-    fn buildVidIds(a: std.mem.Allocator, ids: []const u32, images: []const lanes.stream.Image) ![]u32 {
-        const out = try a.dupe(u32, ids);
-        errdefer a.free(out);
-        const vbase = @import("image_opts.zig").VBASE;
-        var row_off: u32 = 0;
-        for (images) |im| {
-            if (@as(u64, im.at) + im.tokens > out.len) return error.BadImageSpan;
-            for (0..im.tokens) |k| out[im.at + k] = vbase + row_off + @as(u32, @intCast(k));
-            row_off += im.tokens;
-        }
-        return out;
     }
 
     fn admit(p: *anyopaque, slot: u32, max_new: u64) void {
@@ -199,6 +195,28 @@ pub const GpuTarget = struct {
         // a failed prompt leaves the slot empty on every rank, its pages and reservation back
         errdefer if (t.sessions != null) t.abandon(slot);
         const imgs = t.takeImages(slot);
+        var cache_ids_owned: ?[]u32 = null;
+        defer if (cache_ids_owned) |b| t.f.gpa.free(b);
+        var spans_owned: ?[]vision_cache.Span = null;
+        defer if (spans_owned) |b| t.f.gpa.free(b);
+        if (imgs.len > 0) {
+            cache_ids_owned = try vision_cache.buildCacheIds(t.f.gpa, ids, imgs);
+            spans_owned = try vision_cache.spansOf(t.f.gpa, imgs);
+        }
+        const at: usize = if (t.sessions) |ss| blk: {
+            if (imgs.len > 0) {
+                const cids = cache_ids_owned.?;
+                const raw = try ss.find(cids);
+                const safe_hit = if (raw) |h| if (vision_cache.isSafeResumeSpans(h.pos, spans_owned.?, ced.keep)) h else null else null;
+                const r = try @import("request_admission.zig").resumeWithHit(ss, cids, max_new orelse 0, safe_hit);
+                if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+                break :blk @intCast(if (r.damaged) 0 else r.at);
+            } else {
+                const r = try @import("request_admission.zig").resumeRequest(ss, ids, max_new orelse 0);
+                if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
+                break :blk @intCast(if (r.damaged) 0 else r.at);
+            }
+        } else 0;
         var vid_ids_owned: ?[]u32 = null;
         defer if (vid_ids_owned) |b| t.f.gpa.free(b);
         var vrows: ?@import("vision_cuda.zig").Rows = null;
@@ -207,34 +225,24 @@ pub const GpuTarget = struct {
                 t.f.vision = null;
                 vr.deinit();
             }
+            if (cache_ids_owned != null) t.f.sess_ids = null;
         }
         const eff_ids: []const u32 = if (imgs.len > 0) blk: {
-            vid_ids_owned = try buildVidIds(t.f.gpa, ids, imgs);
-            vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
-            t.f.vision = &vrows.?;
+            vid_ids_owned = try vision_cache.buildVidIdsFrom(t.f.gpa, ids, imgs, at);
+            vrows = try @import("vision_cuda.zig").Rows.fromImagesFrom(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden, at);
+            t.f.vision = if (vrows) |*vr| @ptrCast(vr) else null;
+            t.f.sess_ids = cache_ids_owned.?;
             break :blk vid_ids_owned.?;
         } else ids;
-        const text_end: usize = if (imgs.len > 0) blk: {
-            var m: usize = eff_ids.len;
-            for (imgs) |im| m = @min(m, @as(usize, im.at));
-            break :blk m;
-        } else eff_ids.len;
-        const at: usize = if (t.sessions != null and (imgs.len == 0 or text_end >= ced.session_min)) blk: {
-            const probe = eff_ids[0..text_end];
-            const extra: u64 = @intCast(eff_ids.len - text_end);
-            const r = try @import("request_admission.zig").resumeRequest(t.sessions.?, probe, (max_new orelse 0) + extra);
-            if (slot < t.last_miss.len) t.last_miss[slot] = r.miss;
-            break :blk @intCast(@min(r.at, text_end));
-        } else 0;
         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
         const rest = eff_ids[at..];
         if (t.own_prefill and t.prompt_tail == .verify) {
             // the rows before the last token prefill; the last token is the pending row of the first verify window
             const sp = pk.promptSplit(rest.len, .verify);
             pf.state(t.f).taps_rows = 0; // a one-token prompt prefills nothing: no stale taps handed over
-            // sessions: the prompt's snapshot at its replay point: its rows prefilled, an entry, then the rest
+            // sessions: the prompt's snapshot at its safe replay point: its rows prefilled, an entry, then the rest
             const save_at: ?u64 = if (t.sessions == null) null else if (imgs.len == 0) ced.savePoint(eff_ids.len, at) else blk: {
-                const s_at = ced.savePoint(text_end + 1, at) orelse break :blk null;
+                const s_at = vision_cache.savePointSpans(eff_ids.len, at, spans_owned.?) orelse break :blk null;
                 break :blk if (s_at <= at + sp.prefill) s_at else null;
             };
             if (save_at) |s_at| {
@@ -247,7 +255,8 @@ pub const GpuTarget = struct {
             } else try t.f.prefill(rest[0..sp.prefill]);
             // the decoder replay over the prompt's tail (full mode: nothing)
             try t.f.finishPrompt();
-            if (vrows != null) t.f.vision = null;
+            t.f.vision = null;
+            t.f.sess_ids = null;
             try t.handTaps(slot);
             var one: [1]u32 = undefined;
             var out = [_][]u32{&one};
@@ -316,41 +325,38 @@ pub const GpuTarget = struct {
             if (t.sessions != null) t.abandon(slot);
         }
         const imgs = t.takeImages(slot);
-        var text_end: usize = ids.len;
-        if (imgs.len > 0) {
-            const vid_ids = try buildVidIds(t.f.gpa, ids, imgs);
-            errdefer t.f.gpa.free(vid_ids);
-            var vrows = try @import("vision_cuda.zig").Rows.fromImages(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden);
-            errdefer vrows.deinit();
-            for (imgs) |im| text_end = @min(text_end, @as(usize, im.at));
-            t.slot_vision[slot] = .{ .vid_ids = vid_ids, .vrows = vrows, .text_end = text_end };
-        }
         pf.state(t.f).taps_rows = 0;
-        const ss = t.sessions orelse return .{};
         if (imgs.len > 0) {
-            const r: sg.Sessions.Resumed = if (planned) |a| blk: {
-                const safe_hit = if (a.hit) |h| if (h.pos <= text_end) a.hit else null else null;
-                const dropped_hit = a.hit != null and safe_hit == null;
-                const res = try ss.resumePlanned(ids, a.need, safe_hit, a.spills, a.miss);
-                const damaged = res.damaged or dropped_hit;
-                if (damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
-                break :blk .{ .at = if (damaged) 0 else res.at, .damaged = damaged, .miss = res.miss };
-            } else blk: {
-                if (text_end < ced.session_min) break :blk .{};
-                const probe = ids[0..text_end];
-                const extra: u64 = @intCast(ids.len - text_end);
-                const before = ss.stats.damaged;
-                const res = try @import("request_admission.zig").resumeRequest(ss, probe, (max_new orelse 0) + extra);
-                break :blk .{ .at = @min(res.at, text_end), .damaged = ss.stats.damaged != before, .miss = res.miss };
-            };
-            // Save the pure-text prefix strictly before the first image (`< text_end`, grid-aligned)
-            // because `sched.Planner.save_at` sits at `ids.len - 1 > text_end` and `piece()` suppresses saves past `text_end`.
-            if (t.slot_vision[slot]) |*sv| {
-                const start_pos: u64 = if (r.damaged) 0 else r.at;
-                sv.save_at = ced.savePoint(text_end, start_pos);
-            }
+            const cache_ids = try vision_cache.buildCacheIds(t.f.gpa, ids, imgs);
+            errdefer t.f.gpa.free(cache_ids);
+            const spans = try vision_cache.spansOf(t.f.gpa, imgs);
+            errdefer t.f.gpa.free(spans);
+            const r: sg.Sessions.Resumed = if (t.sessions) |ss| blk: {
+                if (planned) |a| {
+                    const safe_hit = if (a.hit) |h| if (vision_cache.isSafeResumeSpans(h.pos, spans, ced.keep)) a.hit else null else null;
+                    const dropped_hit = a.hit != null and safe_hit == null;
+                    const res = try ss.resumePlanned(cache_ids, a.need, safe_hit, a.spills, a.miss);
+                    const damaged = res.damaged or dropped_hit;
+                    if (damaged) try @import("request_admission.zig").afterMiss(ss, cache_ids, max_new orelse 0);
+                    break :blk .{ .at = if (damaged) 0 else res.at, .damaged = damaged, .miss = res.miss };
+                } else {
+                    const before = ss.stats.damaged;
+                    const raw = try ss.find(cache_ids);
+                    const safe_hit = if (raw) |h| if (vision_cache.isSafeResumeSpans(h.pos, spans, ced.keep)) h else null else null;
+                    const res = try @import("request_admission.zig").resumeWithHit(ss, cache_ids, max_new orelse 0, safe_hit);
+                    break :blk .{ .at = if (res.damaged) 0 else res.at, .damaged = ss.stats.damaged != before or res.damaged, .miss = res.miss };
+                }
+            } else .{};
+            const start_pos: u64 = if (r.damaged) 0 else r.at;
+            const vid_ids = try vision_cache.buildVidIdsFrom(t.f.gpa, ids, imgs, start_pos);
+            errdefer t.f.gpa.free(vid_ids);
+            var vrows = try @import("vision_cuda.zig").Rows.fromImagesFrom(t.f.runner.d, t.f.runner.stream, imgs, t.f.cfg.hidden, start_pos);
+            errdefer if (vrows) |*vr| vr.deinit();
+            const save_at: ?u64 = if (t.sessions != null) vision_cache.savePointSpans(ids.len, start_pos, spans) else null;
+            t.slot_vision[slot] = .{ .vid_ids = vid_ids, .cache_ids = cache_ids, .vrows = vrows, .spans = spans, .save_at = save_at };
             return .{ .at = r.at, .damaged = r.damaged, .miss = r.miss };
         }
+        const ss = t.sessions orelse return .{};
         if (planned) |a| {
             const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
             if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
@@ -366,11 +372,15 @@ pub const GpuTarget = struct {
         try t.onSlot(slot);
         const sv_ptr: ?*SlotVision = if (slot < t.slot_vision.len) if (t.slot_vision[slot]) |*sv| sv else null else null;
         const eff_ids: []const u32 = if (sv_ptr) |sv| sv.vid_ids else ids;
-        const allow_save = save and (if (sv_ptr) |sv| end <= sv.text_end else true);
+        const allow_save = save and (if (sv_ptr) |sv| !sv.saved and vision_cache.isSafeResumeSpans(end, sv.spans, ced.keep) else true);
         if (sv_ptr) |sv| {
-            t.f.vision = &sv.vrows;
+            t.f.vision = if (sv.vrows) |*vr| @ptrCast(vr) else null;
+            t.f.sess_ids = sv.cache_ids;
         }
-        defer t.f.vision = null;
+        defer {
+            t.f.vision = null;
+            t.f.sess_ids = null;
+        }
         if (start == end and allow_save) {
             // a leaving prompt's finished rows kept as they stand (the lane host: its client left mid-prompt)
             if (t.f.slot.pos != start or start < ced.session_min or end + 1 > eff_ids.len) return error.NotAChain;
@@ -501,6 +511,7 @@ pub const GpuTarget = struct {
     fn tail(p: *anyopaque, slot: u32, ids: []const u32, sampling: ?lanes.Sampling, draw: u64) anyerror!?u32 {
         _ = draw;
         const t = self_(p);
+        defer t.clearSlotVision(slot);
         _ = t.takeFirst(slot); // the first token comes from the round's window, its bits the lane core's
         try t.onSlot(slot);
         if (ids.len == 0 or t.f.slot.pos != ids.len - 1) return error.NotAChain;
@@ -599,6 +610,7 @@ pub const GpuTarget = struct {
         var segs: [16]pf.MultiSeg = undefined;
         var n: usize = 0;
         for (list) |q| {
+            if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) continue;
             if (q.ids.len < 2 or n == segs.len) continue;
             const end: u64 = q.ids.len - 1;
             const tl = ced.tailOf(end);

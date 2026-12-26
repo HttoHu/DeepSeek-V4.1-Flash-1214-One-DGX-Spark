@@ -15,14 +15,32 @@ pub const Rows = struct {
     dim: usize,
 
     pub fn fromImages(d: *const cuda.Driver, stream: cuda.Stream, images: []const lanes.stream.Image, dim: usize) !Rows {
+        return (try fromImagesFrom(d, stream, images, dim, 0)) orelse .{
+            .buf = try cuda.DeviceBuffer.alloc(d, 256),
+            .n_rows = 0,
+            .dim = dim,
+        };
+    }
+
+    /// Uploads only image rows at or after `start_pos` (skipping images already covered by a resumed KV prefix).
+    /// Returns null when every image in `images` lies strictly before `start_pos`.
+    pub fn fromImagesFrom(d: *const cuda.Driver, stream: cuda.Stream, images: []const lanes.stream.Image, dim: usize, start_pos: u64) !?Rows {
         var total_rows: usize = 0;
-        for (images) |im| total_rows += im.tokens;
+        for (images) |im| {
+            const at: u64 = im.at;
+            const end: u64 = at + im.tokens;
+            if (end <= start_pos) continue;
+            if (at < start_pos) return error.ImageSplitByResume;
+            total_rows += im.tokens;
+        }
+        if (total_rows == 0) return null;
         const row_bytes = dim * 2;
         const total_bytes = total_rows * row_bytes;
         var buf = try cuda.DeviceBuffer.alloc(d, @max(total_bytes, 256));
         errdefer buf.free();
         var off: usize = 0;
         for (images) |im| {
+            if (@as(u64, im.at) + im.tokens <= start_pos) continue;
             const bytes = std.mem.sliceAsBytes(im.pixels);
             const need = @as(usize, im.tokens) * row_bytes;
             if (bytes.len < need) return error.BadImageRows;

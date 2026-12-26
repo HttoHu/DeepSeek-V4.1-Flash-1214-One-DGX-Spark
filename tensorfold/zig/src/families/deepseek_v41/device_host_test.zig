@@ -20,6 +20,7 @@ test {
     _ = @import("graph_marks_fallback_test.zig");
     _ = @import("batch_tree.zig");
     _ = @import("slot_drafts_test.zig");
+    _ = @import("vision_cache.zig");
     _ = @import("slot_drafts_chain_test.zig");
     _ = @import("multi_test.zig");
     _ = @import("branches_test.zig");

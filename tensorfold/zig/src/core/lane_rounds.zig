@@ -33,7 +33,7 @@ pub const Rounds = struct {
     pub const Wait = @import("wait_reason.zig").Wait;
     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
-    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
+    pub const Ask = struct { key: usize, prompt: []const u32, images: []const lanes.stream.Image = &.{}, max_tokens: u32, submitted_s: f64 };
 
     pub const VTable = struct {
         /// An admission pass starts (a lane is free and requests wait).
@@ -80,7 +80,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
         while (i < h.queued.items.len and free > 0 and !pressure.holds(h)) {
             const job = h.queued.items[i];
             var why: []const u8 = "";
-            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
+            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .images = job.request.images, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
             switch (v) {
                 .admit => {
                     if (h.admitted.append(h.gpa, job)) |_| {} else |_| break;

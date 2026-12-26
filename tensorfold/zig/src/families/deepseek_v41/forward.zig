@@ -67,6 +67,9 @@ pub const Forward = struct {
     send: ?cuda.DeviceBuffer = null,
     /// the window's token ids (the embedding step reads them; window() copies them into ids_own)
     ids: []const u32 = &.{},
+    /// optional full-prompt session/cache IDs indexed by absolute slot position (used for vision prompts so
+    /// `f.sess.commit` records deterministic image-hash IDs while `f.ids` holds `VBASE + row` for CUDA kernels)
+    sess_ids: ?[]const u32 = null,
     /// TF_DSV41_IMAGES=native (vision_rows.zig): every rank keeps image positions out of Engram; rank 0's image rows
     images: bool = false,
     /// TF_DSV41_BIAS_VL loaded (every rank): image rows route with gate.bias_vl ("L<i>.moe.bias_vl")
