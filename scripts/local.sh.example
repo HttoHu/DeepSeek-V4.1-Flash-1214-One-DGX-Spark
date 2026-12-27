@@ -8,24 +8,30 @@
 # MODEL_DIR=$HOME/models/hf/DeepSeek-V4.1-Flash-1214-One-DGX-Spark
 # AUTO_DOWNLOAD=1
 
-# Context & KV pool (TP=1 defaults: 1M native context, 1M shared 5-bit MLA KV pool, 4 slots).
+# Context & KV pool (TP=1 defaults: 1M native context, 2M shared 5-bit MLA KV pool, 4 slots, 2048 prefill rows).
 # CONTEXT=1048576
-# POOL_TOKENS=1048576
+# POOL_TOKENS=2097152
+# PREFILL_ROWS=2048
 # FLOOR_GIB=3.5
 # FLOOR_HARD_GIB=1.5
 # SERVE_DIP_GIB=1.0
 # MEMGUARD_GIB=1.5
 
-# Prefix KV cache / sessions across all live slots (default: on when SESSIONS=1).
+# Prefix KV cache / sessions across all live slots (TP=1 defaults: pure RAM + 2M KV pool, NVMe disk spilling disabled).
+# Set SESSION_DISK=/sessions to re-enable NVMe session persistence (bounded by SESSION_DISK_GIB).
 # SESSIONS=1
 # SESSION_SLOTS=1
+# SESSION_RAM_MIB=128
+# SESSION_DISK=0
+# SESSION_DISK_GIB=64
 
-# Vision (TP=1 defaults to native embedded CUDA Vision: VISION=1, VISION_NATIVE=1, 0 MiB idle, no sidecar).
+# Vision (TP=1 defaults to native embedded CUDA Vision: VISION=1, VISION_NATIVE=1, 64 MiB post-image cache, 0 MiB idle, no sidecar).
 # Supports up to 50 images/request and 40,000 visual tokens (<=1,024 tokens/image).
 # Set VISION=0 to disable Vision completely (reclaims transient encode spikes / extra headroom if hitting OOM).
 # Set VISION_NATIVE=0 to use the legacy Python dsv41-vision sidecar (required for video_url); on TP=2, VISION_ON_WORKER=1 runs it on the worker.
 # VISION=1
 # VISION_NATIVE=1
+# VISION_IMAGE_CACHE_MIB=64
 # VISION_ON_WORKER=0
 # VISION_MAX_IMAGES=50
 # VISION_MAX_ROWS=40000

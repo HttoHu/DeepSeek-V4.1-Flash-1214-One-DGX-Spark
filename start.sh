@@ -34,6 +34,9 @@ SERVE=(tensorfold-dsv41 serve /model --host "$HOST" --port "$PORT" --name "$SERV
 [[ "$DRAFTS" != 0 ]] || SERVE+=(--no-drafts)
 [[ -z "$REASONING_EFFORT" ]] || SERVE+=(--reasoning-effort "$REASONING_EFFORT")
 [[ "$API_KEY" != 1 ]] || SERVE+=(--api-key-file "$API_KEY_IN_CONTAINER")
+if [[ "$VISION" == 1 && "${VISION_IMAGE_CACHE_MIB:-0}" =~ ^[1-9][0-9]*$ ]]; then
+  SERVE+=(--vision --vision-max-images "$VISION_MAX_IMAGES" --vision-image-cache-mib "$VISION_IMAGE_CACHE_MIB")
+fi
 SERVE+=("$@")
 
 B=$'\033[1m'; M=$'\033[1;35m'; G=$'\033[1;32m'; D=$'\033[2m'; R=$'\033[0m'
@@ -49,7 +52,8 @@ STEPS=5
 step() { printf '%s[%s/%s]%s %s%s%s\n' "$M" "$1" "$STEPS" "$R" "$B" "$2" "$R"; }
 
 command -v docker >/dev/null || die "docker is not installed"
-mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$RUNTIME_CACHE_DIR"
+! session_disk_enabled || mkdir -p "$SESSIONS_DIR"
 exec 8>"$STATE_DIR/start.lock"
 flock -n 8 || die "another start script is already running; wait for it to finish"
 (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
@@ -225,8 +229,8 @@ here=(docker run -d --name "$CONTAINER_NAME" $RUN_ARGS $SECCOMP_ARG_LOCAL
       -v "$HEAD_ENGRAM_DIR:/engram:ro"
       -v "$ASSETS_DIR:/assets:ro"
       -v "$PREPARED_DIR:/prepared"
-      -v "$SESSIONS_DIR:/sessions"
       -v "$RUNTIME_CACHE_DIR:/cache")
+! session_disk_enabled || here+=(-v "$SESSIONS_DIR:/sessions")
 if [[ "$API_KEY" == 1 ]]; then here+=(-v "$API_KEY_FILE:$API_KEY_IN_CONTAINER:ro"); fi
 if (( ATTIC_ENABLED )); then
   log "Display carveout (spark-attic): enabled (${ATTIC_MIB} MiB via $ATTIC_SOCKET)"
